@@ -4,7 +4,8 @@
 
 | Version | Supported          | Notes                          |
 | ------- | ------------------ | ------------------------------ |
-| 0.3.x   | :white_check_mark: | Current release, REST API v2   |
+| 1.0.x   | :white_check_mark: | Current release, REST API v2 for Cloud and dev |
+| 0.3.x   | :x:                | Superseded by 1.0.x |
 | 0.2.x   | :x:                | Used the undocumented dashboard GraphQL API; no longer maintained |
 
 ## Reporting a Vulnerability

@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [1.0.0] - 2026-12-03
 
-A breaking release (MAJOR bump) that makes output and exit codes consistent for
+This breaking release makes output and exit codes consistent for
 agents and scripts, moves `--dev` fully onto the dev server's REST v2 API, fixes
 several request-shape bugs against the Cloud API, and adds the missing v2
 features: run and function control, environments, keys, webhooks, Insights,
@@ -48,6 +48,10 @@ sessions, experiments and scores.
   were thrown away; the earlier run ID and the sync result are now shown.
 - App SDK details were read from fields the API no longer returns; they come from `latestSync`.
 - An environment with no type now shows `PRODUCTION`.
+- `env use` warns and saves locally if Cloud verification is unavailable.
+- `config set` can repair invalid saved URLs.
+- `runs watch` no longer retains run IDs beyond the polling window.
+- Backlog only accepts queued and running statuses, and text metrics now show paused runs.
 - `--dev` sent your Cloud credential to the dev server; it never does now.
 - `runs wait` / `invoke --wait` under `--dev` ended early on a sleeping run: the
   dev server (v1.53, v1.54) reports it `COMPLETED` with no `endedAt`. Such a run
