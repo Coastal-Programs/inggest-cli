@@ -2,1237 +2,689 @@ package commands
 
 import (
 	"bytes"
-	"encoding/json"
+	"context"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Coastal-Programs/inggest-cli/internal/cli/clierr"
 	"github.com/Coastal-Programs/inggest-cli/internal/cli/state"
 	"github.com/Coastal-Programs/inggest-cli/internal/common/config"
 	"github.com/Coastal-Programs/inggest-cli/internal/inngest"
+	"github.com/Coastal-Programs/inggest-cli/pkg/output"
 )
 
-func TestHealthCmdExists(t *testing.T) {
-	cmd := NewHealthCmd()
+const (
+	healthAccountOK   = `{"data":{"id":"acct-1","name":"Acme"}}`
+	healthEventKey    = "evkey-health"
+	healthScopeBody   = `{"errors":[{"code":"insufficient_scope","message":"missing account scope"}]}`
+	healthForbidBody  = `{"errors":[{"code":"forbidden","message":"forbidden"}]}`
+	metricsSinglePage = `{"data":[{"id":"r1","status":"QUEUED","app":{"id":"app-1"},"function":{"id":"fn-1","name":"My Fn"}}],"page":{"cursor":"more","hasMore":true}}`
+)
 
-	if cmd.Use != "health" {
-		t.Errorf("expected Use %q, got %q", "health", cmd.Use)
-	}
-	if cmd.RunE == nil {
-		t.Error("expected RunE to be set")
-	}
+// healthClosedURL returns the URL of a server that is no longer listening.
+func healthClosedURL(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	return srv.URL
 }
 
-func TestMetricsCmdExists(t *testing.T) {
-	cmd := NewMetricsCmd()
-
-	if cmd.Use != "metrics" {
-		t.Errorf("expected Use %q, got %q", "metrics", cmd.Use)
-	}
-	if cmd.RunE == nil {
-		t.Error("expected RunE to be set")
-	}
-}
-
-func TestMetricsCmdFlags(t *testing.T) {
-	cmd := NewMetricsCmd()
-
-	sinceFlag := cmd.Flags().Lookup("since")
-	if sinceFlag == nil {
-		t.Fatal("expected --since flag to exist")
-	}
-	if sinceFlag.DefValue != "24h" {
-		t.Errorf("expected --since default %q, got %q", "24h", sinceFlag.DefValue)
-	}
-
-	fnFlag := cmd.Flags().Lookup("function")
-	if fnFlag == nil {
-		t.Fatal("expected --function flag to exist")
-	}
-	if fnFlag.DefValue != "" {
-		t.Errorf("expected --function default %q, got %q", "", fnFlag.DefValue)
-	}
-}
-
-func TestBacklogCmdExists(t *testing.T) {
-	cmd := NewBacklogCmd()
-
-	if cmd.Use != "backlog" {
-		t.Errorf("expected Use %q, got %q", "backlog", cmd.Use)
-	}
-	if cmd.RunE == nil {
-		t.Error("expected RunE to be set")
-	}
-}
-
-func TestMaxPagesConstant(t *testing.T) {
-	if maxPages != 50 {
-		t.Errorf("expected maxPages == 50, got %d", maxPages)
-	}
-}
-
-func TestHealth_AllPassed(t *testing.T) {
-	srv := newMockServer(t,
-		nil, map[string]http.HandlerFunc{
-			"/v2/envs":     jsonOK(`{"data":[]}`),
-			"/api/v2/envs": jsonOK(`{"data":[]}`),
-			"/dev": func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusOK)
-				w.Write([]byte(`{"version":"test"}`))
-			},
-		},
-	)
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123", EventKey: "evt-key-123"}
-	state.Output = testOutputJSON
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = true
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewHealthCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
-	}
-
-	healthy, ok := result["healthy"]
+// healthStatuses maps each check name to its status.
+func healthStatuses(t *testing.T, out string) (map[string]string, map[string]any) {
+	t.Helper()
+	obj := decodeObject(t, out)
+	checks, ok := obj["checks"].([]any)
 	if !ok {
-		t.Fatal("expected 'healthy' key in output")
+		t.Fatalf("checks missing: %s", out)
 	}
-	if healthy != true {
-		t.Errorf("expected healthy=true, got %v", healthy)
+	got := map[string]string{}
+	order := make([]string, 0, len(checks))
+	for _, c := range checks {
+		m := c.(map[string]any)
+		got[m["check"].(string)] = m["status"].(string)
+		order = append(order, m["check"].(string))
+	}
+	if strings.Join(order, ",") != "credential,event_key,api,dev_server" {
+		t.Errorf("check order = %v", order)
+	}
+	return got, obj
+}
+
+func TestHealth_CloudAllOK(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{
+		"GET /v2/account": jsonOK(healthAccountOK),
+		"GET /dev":        jsonOK(`{}`),
+	})
+	setupCloudState(t, srv.URL)
+	state.Config.EventKey = healthEventKey
+
+	got, err := runCmd(t, NewHealthCmd())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	statuses, obj := healthStatuses(t, got)
+	want := map[string]string{"credential": "ok", "event_key": "ok", "api": "ok", "dev_server": "ok"}
+	for k, v := range want {
+		if statuses[k] != v {
+			t.Errorf("%s = %q, want %q", k, statuses[k], v)
+		}
+	}
+	if obj["healthy"] != true {
+		t.Errorf("healthy = %v", obj["healthy"])
+	}
+	if !strings.Contains(got, "reachable, credential accepted") || !strings.Contains(got, "reachable at "+srv.URL) {
+		t.Errorf("details missing:\n%s", got)
+	}
+	if rec.all()[0].Auth == "" {
+		t.Error("account check must carry the credential")
 	}
 }
 
-func TestHealth_NoSigningKey(t *testing.T) {
-	srv := newMockServer(t,
-		nil, map[string]http.HandlerFunc{
-			"/v2/envs":     jsonStatus(http.StatusUnauthorized, v2Unauthorized),
-			"/api/v2/envs": jsonStatus(http.StatusUnauthorized, v2Unauthorized),
-		},
-	)
-	defer srv.Close()
+func TestHealth_CloudInsufficientScopeIsOK(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"GET /v2/account": jsonStatus(http.StatusForbidden, healthScopeBody),
+	})
+	setupCloudState(t, srv.URL)
+	state.DevServer = healthClosedURL(t)
 
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
+	got, err := runCmd(t, NewHealthCmd())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	statuses, obj := healthStatuses(t, got)
+	if statuses["api"] != "ok" || statuses["event_key"] != "warn" || statuses["dev_server"] != "skip" || obj["healthy"] != true {
+		t.Errorf("statuses = %v healthy = %v", statuses, obj["healthy"])
+	}
+	if !strings.Contains(got, "lacks the account scope") {
+		t.Errorf("expected scope detail:\n%s", got)
+	}
+}
 
+func TestHealth_CloudFailures(t *testing.T) {
+	for name, handler := range map[string]http.HandlerFunc{
+		"unauthorized": jsonStatus(http.StatusUnauthorized, v2Unauthorized),
+		"forbidden":    jsonStatus(http.StatusForbidden, healthForbidBody),
+		"bad request":  jsonStatus(http.StatusBadRequest, v2BadRequest),
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, _ := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/account": handler})
+			setupCloudState(t, srv.URL)
+			state.DevServer = healthClosedURL(t)
+
+			got, err := runCmd(t, NewHealthCmd())
+			requireExit(t, err, clierr.ExitCheckFailed)
+			requireErrContains(t, err, "health check failed")
+			statuses, obj := healthStatuses(t, got)
+			if statuses["api"] != "fail" || statuses["credential"] != "ok" || obj["healthy"] != false {
+				t.Errorf("statuses = %v healthy = %v", statuses, obj["healthy"])
+			}
+		})
+	}
+}
+
+func TestHealth_MissingCredential(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"GET /v2/account": jsonStatus(http.StatusUnauthorized, v2Unauthorized),
+	})
+	setupCloudState(t, srv.URL)
 	state.Config = &config.Config{}
-	state.Output = testOutputJSON
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
+	state.DevServer = healthClosedURL(t)
 
-	cmd := NewHealthCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		err := cmd.Execute()
-		if err == nil {
-			t.Fatal("expected health check to return an error")
-		}
-	})
-
-	if !strings.Contains(got, `"api_key"`) {
-		t.Errorf("expected output to contain api_key check, got: %s", got)
+	got, err := runCmd(t, NewHealthCmd())
+	requireExit(t, err, clierr.ExitCheckFailed)
+	statuses, _ := healthStatuses(t, got)
+	if statuses["credential"] != "fail" || statuses["api"] != "fail" {
+		t.Errorf("statuses = %v", statuses)
 	}
-	if !strings.Contains(got, `"fail"`) {
-		t.Errorf("expected output to contain status 'fail', got: %s", got)
+	if !strings.Contains(got, "inngest auth login") {
+		t.Errorf("credential detail should explain how to log in:\n%s", got)
 	}
 }
 
-func TestMetrics_Success(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"COMPLETED","startedAt":"2099-01-01T00:00:00Z","endedAt":"2099-01-01T00:00:01Z","function":{"id":"fn1","name":"fn1","slug":"fn1"},"trigger":{"eventName":"evt"}},{"id":"r2","status":"COMPLETED","startedAt":"2099-01-01T00:00:00Z","endedAt":"2099-01-01T00:00:02Z","function":{"id":"fn1","name":"fn1","slug":"fn1"},"trigger":{"eventName":"evt"}},{"id":"r3","status":"FAILED","startedAt":"2099-01-01T00:00:00Z","endedAt":"2099-01-01T00:00:01Z","function":{"id":"fn2","name":"fn2","slug":"fn2"},"trigger":{"eventName":"evt"}},{"id":"r4","status":"RUNNING","function":{"id":"fn1","name":"fn1","slug":"fn1"},"trigger":{"eventName":"evt"}}],"page":{"hasMore":false}}`),
-	})
-	defer srv.Close()
+func TestHealth_DevMode(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{"GET /dev": jsonOK(`{}`)})
+	setupDevState(t, srv.URL)
 
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputJSON
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewMetricsCmd()
-	cmd.SetArgs([]string{"--since", "24h"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
+	got, err := runCmd(t, NewHealthCmd())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	statuses, obj := healthStatuses(t, got)
+	want := map[string]string{"credential": "skip", "event_key": "skip", "api": "skip", "dev_server": "ok"}
+	for k, v := range want {
+		if statuses[k] != v {
+			t.Errorf("%s = %q, want %q", k, statuses[k], v)
 		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
 	}
-
-	// JSON numbers are float64
-	if total, ok := result["total"].(float64); !ok || total != 4 {
-		t.Errorf("expected total=4, got %v", result["total"])
+	if obj["healthy"] != true {
+		t.Errorf("healthy = %v", obj["healthy"])
 	}
-	if completed, ok := result["completed"].(float64); !ok || completed != 2 {
-		t.Errorf("expected completed=2, got %v", result["completed"])
-	}
-	if failed, ok := result["failed"].(float64); !ok || failed != 1 {
-		t.Errorf("expected failed=1, got %v", result["failed"])
-	}
-	if running, ok := result["running"].(float64); !ok || running != 1 {
-		t.Errorf("expected running=1, got %v", result["running"])
+	for _, r := range rec.all() {
+		if r.Path != "/dev" {
+			t.Errorf("dev mode must not call the cloud API, got %s", r.Path)
+		}
 	}
 }
 
-func TestBacklog_WithRuns(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"RUNNING","function":{"id":"fn1","name":"Process Payment","slug":"fn1"},"trigger":{"eventName":"evt"}},{"id":"r2","status":"QUEUED","function":{"id":"fn1","name":"Process Payment","slug":"fn1"},"trigger":{"eventName":"evt"}}],"page":{"hasMore":false}}`),
-	})
-	defer srv.Close()
+func TestHealth_DevModeServerDown(t *testing.T) {
+	setupDevState(t, healthClosedURL(t))
 
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputJSON
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewBacklogCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
-	}
-
-	if _, ok := result["entries"]; !ok {
-		t.Errorf("expected 'entries' key in output, got keys: %v", result)
-	}
-}
-
-func TestBacklog_Empty(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[],"page":{"hasMore":false}}`),
-	})
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputJSON
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewBacklogCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	got = strings.TrimSpace(got)
-	if got != "[]" {
-		t.Errorf("expected empty array '[]', got: %s", got)
-	}
-}
-
-func TestMetrics_TextOutput(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"COMPLETED","startedAt":"2099-01-01T00:00:00Z","endedAt":"2099-01-01T00:00:01Z","function":{"id":"fn1","name":"fn1","slug":"fn1"},"trigger":{"eventName":"evt"}}],"page":{"hasMore":false}}`),
-	})
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputText
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewMetricsCmd()
-	cmd.SetArgs([]string{"--since", "24h"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	if !strings.Contains(got, "Total runs") {
-		t.Errorf("expected text output to contain 'Total runs', got: %s", got)
-	}
-	if !strings.Contains(got, "Success rate") {
-		t.Errorf("expected text output to contain 'Success rate', got: %s", got)
-	}
-}
-
-func TestMetrics_WithFunctionFilter(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"COMPLETED","startedAt":"2099-01-01T00:00:00Z","endedAt":"2099-01-01T00:00:01Z","function":{"id":"fn-123","name":"fn1","slug":"fn1"},"trigger":{"eventName":"evt"}}],"page":{"hasMore":false}}`),
-	})
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputJSON
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewMetricsCmd()
-	cmd.SetArgs([]string{"--since", "1h", "--function", "fn-123"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
-	}
-
-	if total, ok := result["total"].(float64); !ok || total != 1 {
-		t.Errorf("expected total=1, got %v", result["total"])
-	}
-}
-
-func TestMetrics_InvalidSince(t *testing.T) {
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputJSON
-
-	cmd := NewMetricsCmd()
-	cmd.SetArgs([]string{"--since", "notaduration"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	err := cmd.Execute()
-	if err == nil {
-		t.Fatal("expected error for invalid --since")
-	}
-	if !strings.Contains(err.Error(), "invalid --since") {
-		t.Errorf("expected error about invalid --since, got: %v", err)
+	got, err := runCmd(t, NewHealthCmd())
+	requireExit(t, err, clierr.ExitCheckFailed)
+	statuses, _ := healthStatuses(t, got)
+	if statuses["dev_server"] != "fail" || !strings.Contains(got, "not reachable at "+state.DevServer) {
+		t.Errorf("statuses = %v\n%s", statuses, got)
 	}
 }
 
 func TestHealth_TextOutput(t *testing.T) {
-	srv := newMockServer(t,
-		nil, map[string]http.HandlerFunc{
-			"/v2/envs":     jsonOK(`{"data":[]}`),
-			"/api/v2/envs": jsonOK(`{"data":[]}`),
-			"/dev": func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusOK)
-				w.Write([]byte(`{"version":"test"}`))
-			},
-		},
-	)
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123", EventKey: "evt-key-123"}
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"GET /v2/account": jsonOK(healthAccountOK),
+		"GET /dev":        jsonOK(`{}`),
+	})
+	setupCloudState(t, srv.URL)
 	state.Output = testOutputText
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = true
-	state.AppVersion = testAppVersion
-	state.Env = ""
+
+	got, err := runCmd(t, NewHealthCmd())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{"✓  credential", "!  event_key", "✓  api", "✓  dev_server", "All checks passed."} {
+		if !strings.Contains(got, want) {
+			t.Errorf("text missing %q:\n%s", want, got)
+		}
+	}
+
+	state.Output = testOutputTable
+	state.Config = &config.Config{}
+	state.DevServer = healthClosedURL(t)
+	srv2, _ := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/account": jsonStatus(http.StatusUnauthorized, v2Unauthorized)})
+	state.APIBaseURL = srv2.URL
+	got, err = runCmd(t, NewHealthCmd())
+	requireExit(t, err, clierr.ExitCheckFailed)
+	for _, want := range []string{"✗  credential", "✗  api", "-  dev_server", "Some checks failed."} {
+		if !strings.Contains(got, want) {
+			t.Errorf("table missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestHealth_FieldsUseStructuredOutput(t *testing.T) {
+	setupDevState(t, healthClosedURL(t))
+	state.Output = testOutputText
+	output.SetFields([]string{"healthy"})
+
+	got, err := runCmd(t, NewHealthCmd())
+	requireExit(t, err, clierr.ExitCheckFailed)
+	if strings.TrimSpace(got) != "healthy: false" {
+		t.Errorf("--fields output = %q", got)
+	}
+}
+
+func TestHealth_PrintError(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{"GET /dev": jsonOK(`{}`)})
+	setupDevState(t, srv.URL)
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	_ = w.Close()
+	old := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
 
 	cmd := NewHealthCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	if !strings.Contains(got, "api_key") {
-		t.Errorf("expected text output to contain 'api_key', got: %s", got)
-	}
-	if !strings.Contains(got, "All checks passed") {
-		t.Errorf("expected text output to contain 'All checks passed', got: %s", got)
+	cmd.SetArgs(nil)
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	err = cmd.ExecuteContext(context.Background())
+	os.Stdout = old
+	if err == nil || exitCode(err) == clierr.ExitCheckFailed {
+		t.Errorf("a write failure must be returned as-is, got %v", err)
 	}
 }
 
-func TestBacklog_TextOutput(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[],"page":{"hasMore":false}}`),
-	})
-	defer srv.Close()
+func TestHealth_RejectsArgs(t *testing.T) {
+	setupDevState(t, healthClosedURL(t))
+	if _, err := runCmd(t, NewHealthCmd(), "extra"); err == nil {
+		t.Error("health takes no arguments")
+	}
+}
 
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
+// metricsRun returns a v2 run JSON object with the given status and extra fields.
+func metricsRun(id, status, extra string) string {
+	s := `{"id":"` + id + `","status":"` + status + `","app":{"id":"app-1"},"function":{"id":"fn-1","name":"My Fn"}`
+	if extra != "" {
+		s += "," + extra
+	}
+	return s + "}"
+}
 
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
+// metricsRunsPage wraps runs in a v2 runs page.
+func metricsRunsPage(cursor string, hasMore bool, runs ...string) string {
+	more := "false"
+	if hasMore {
+		more = "true"
+	}
+	return `{"data":[` + strings.Join(runs, ",") + `],"page":{"cursor":"` + cursor + `","hasMore":` + more + `}}`
+}
+
+// metricsMixedRuns serves two pages of runs covering every status.
+func metricsMixedRuns(t *testing.T) http.HandlerFunc {
+	t.Helper()
+	page1 := metricsRunsPage("c2", true,
+		metricsRun("r1", "COMPLETED", `"durationMs":"1000"`),
+		metricsRun("r2", "COMPLETED", `"durationMs":"3000"`),
+		metricsRun("r3", "COMPLETED", `"startedAt":"2024-01-01T00:00:00Z","endedAt":"2024-01-01T00:00:02Z"`),
+		metricsRun("r4", "COMPLETED", ""),
+		metricsRun("r5", "FAILED", `"durationMs":"500"`),
+	)
+	page2 := metricsRunsPage("", false,
+		metricsRun("r6", "CANCELLED", ""),
+		metricsRun("r7", "QUEUED", ""),
+		metricsRun("r8", "RUNNING", `"startedAt":"2024-01-01T00:00:00Z"`),
+		metricsRun("r9", "PAUSED", ""),
+		metricsRun("r10", "SKIPPED", ""),
+		metricsRun("r11", "UNKNOWN", ""),
+	)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cursor") == "c2" {
+			jsonOK(page2)(w, r)
+			return
+		}
+		jsonOK(page1)(w, r)
+	}
+}
+
+func TestMetrics_JSON(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/runs": metricsMixedRuns(t)})
+	setupCloudState(t, srv.URL)
+
+	got, err := runCmd(t, NewMetricsCmd())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	m := decodeObject(t, got)
+	want := map[string]any{
+		"period": "24h", "total": 11.0, "queued": 1.0, "running": 1.0, "paused": 1.0, "completed": 4.0,
+		"failed": 1.0, "cancelled": 1.0, "skipped": 1.0, "finished": 7.0, "successRate": 57.1, "failureRate": 14.3,
+		"durationSamples": 4.0, "p50Ms": 1000.0, "p90Ms": 2000.0, "p99Ms": 2000.0, "truncated": false,
+	}
+	for k, v := range want {
+		if m[k] != v {
+			t.Errorf("%s = %v (%T), want %v", k, m[k], m[k], v)
+		}
+	}
+	if len(m) != len(want) {
+		t.Errorf("unexpected keys: %v", m)
+	}
+
+	reqs := rec.all()
+	if len(reqs) != 2 {
+		t.Fatalf("requests = %d, want 2", len(reqs))
+	}
+	if reqs[1].Query["cursor"][0] != "c2" {
+		t.Errorf("second page cursor = %v", reqs[1].Query["cursor"])
+	}
+	for _, r := range reqs {
+		if r.Query["limit"][0] != "100" || len(r.Query["status"]) != 0 {
+			t.Errorf("query = %v", r.Query)
+		}
+		from, err := time.Parse(time.RFC3339Nano, r.Query["from"][0])
+		if err != nil || time.Since(from) < 23*time.Hour || time.Since(from) > 25*time.Hour {
+			t.Errorf("from = %v (%v), want ~24h ago", r.Query["from"], err)
+		}
+	}
+}
+
+func TestMetrics_FiltersAndSince(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/runs": jsonOK(metricsRunsPage("", false))})
+	setupCloudState(t, srv.URL)
+
+	got, err := runCmd(t, NewMetricsCmd(), "--since", "2024-01-01T00:00:00Z", "--status", "completed,failed",
+		"--app", "app-1", "--function", "fn-1,fn-2")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	q := rec.last(t).Query
+	if strings.Join(q["status"], ",") != "COMPLETED,FAILED" || strings.Join(q["functionId"], ",") != "fn-1,fn-2" ||
+		strings.Join(q["appId"], ",") != "app-1" || q["from"][0] != "2024-01-01T00:00:00Z" {
+		t.Errorf("query = %v", q)
+	}
+	m := decodeObject(t, got)
+	if m["period"] != "2024-01-01T00:00:00Z" || m["total"] != 0.0 || m["successRate"] != 0.0 || m["p50Ms"] != 0.0 {
+		t.Errorf("empty metrics = %v", m)
+	}
+}
+
+func TestMetrics_Text(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/runs": metricsMixedRuns(t)})
+	setupCloudState(t, srv.URL)
 	state.Output = testOutputText
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
 
-	cmd := NewBacklogCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
+	got, err := runCmd(t, NewMetricsCmd(), "--since", "1h")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		"Metrics (last 1h):", "Total runs:    11", "Queued:        1", "Running:       1", "Completed:     4",
+		"Paused:        1", "Failed:        1", "Cancelled:     1", "Skipped:       1", "Success rate:  57.1% of 7 finished",
+		"Failure rate:  14.3%", "Duration (4 samples):", "P50:  1s", "P90:  2s", "P99:  2s",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("text missing %q:\n%s", want, got)
 		}
-	})
-
-	if !strings.Contains(got, "No queued or running") {
-		t.Errorf("expected text output to contain 'No queued or running', got: %s", got)
+	}
+	if strings.Contains(got, "truncated") {
+		t.Errorf("no truncation note expected:\n%s", got)
 	}
 }
 
-func TestBacklog_TextWithEntries(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"RUNNING","function":{"id":"fn1","name":"Process Payment","slug":"fn1"},"trigger":{"eventName":"evt"}},{"id":"r2","status":"QUEUED","function":{"id":"fn1","name":"Process Payment","slug":"fn1"},"trigger":{"eventName":"evt"}}],"page":{"hasMore":false}}`),
+func TestMetrics_TableWithoutSamples(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"GET /v2/runs": jsonOK(metricsRunsPage("", false, metricsRun("r1", "QUEUED", ""))),
 	})
-	defer srv.Close()
+	setupCloudState(t, srv.URL)
+	state.Output = testOutputTable
 
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputText
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewBacklogCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	if !strings.Contains(got, "Process Payment") {
-		t.Errorf("expected text output to contain 'Process Payment', got: %s", got)
+	got, err := runCmd(t, NewMetricsCmd())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-}
-
-func TestBacklog_UnknownFunction(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"RUNNING","trigger":{"eventName":"evt"}}],"page":{"hasMore":false}}`),
-	})
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputJSON
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewBacklogCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	// Runs with no Function should be grouped under "(unknown)".
-	if !strings.Contains(got, "(unknown)") {
-		t.Errorf("expected output to contain '(unknown)' for runs with nil function, got: %s", got)
+	if !strings.Contains(got, "Total runs:    1") || !strings.Contains(got, "Success rate:  0.0% of 0 finished") {
+		t.Errorf("summary = %s", got)
+	}
+	if strings.Contains(got, "Duration") || strings.Contains(got, "Note:") {
+		t.Errorf("no duration block or note expected:\n%s", got)
 	}
 }
 
 func TestMetrics_Truncated(t *testing.T) {
-	// With the events-based API, ListRuns always returns HasNextPage=false,
-	// so truncation is no longer triggered. This test verifies a single page is returned.
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"COMPLETED","startedAt":"2099-01-01T00:00:00Z","endedAt":"2099-01-01T00:00:01Z","function":{"id":"fn1","name":"fn1","slug":"fn1"},"trigger":{"eventName":"evt"}}],"page":{"hasMore":false}}`),
-	})
-	defer srv.Close()
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/runs": jsonOK(metricsSinglePage)})
+	setupCloudState(t, srv.URL)
+	state.Output = testOutputText
 
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputJSON
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewMetricsCmd()
-	cmd.SetArgs([]string{"--since", "24h"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
+	got, stderr, err := runCmdStderr(t, NewMetricsCmd())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(rec.all()) != maxPages {
+		t.Errorf("requests = %d, want %d", len(rec.all()), maxPages)
+	}
+	if !strings.Contains(got, "Note: results truncated at 50 runs") || !strings.Contains(stderr, "continue with --after more") {
+		t.Errorf("stdout=%s\nstderr=%s", got, stderr)
 	}
 
-	// With events-based API, truncation no longer happens since ListRuns returns all runs in one page.
-	if total, ok := result["total"].(float64); !ok || total != 1 {
-		t.Errorf("expected total=1, got %v", result["total"])
+	state.Output = testOutputJSON
+	got, _, err = runCmdStderr(t, NewMetricsCmd())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := decodeObject(t, got); m["truncated"] != true || m["total"] != float64(maxPages) {
+		t.Errorf("metrics = %v", m)
 	}
 }
 
-func TestMetrics_TextTruncated(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"COMPLETED","startedAt":"2099-01-01T00:00:00Z","endedAt":"2099-01-01T00:00:01Z","function":{"id":"fn1","name":"fn1","slug":"fn1"},"trigger":{"eventName":"evt"}}],"page":{"hasMore":false}}`),
-	})
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
+func TestMetrics_Fields(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/runs": metricsMixedRuns(t)})
+	setupCloudState(t, srv.URL)
 	state.Output = testOutputText
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
+	output.SetFields([]string{"total", "failed"})
 
-	cmd := NewMetricsCmd()
-	cmd.SetArgs([]string{"--since", "24h"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	// With events-based API, truncation no longer happens. Just verify text output has metrics content.
-	if !strings.Contains(got, "Total runs") {
-		t.Errorf("expected text output to contain 'Total runs', got: %s", got)
+	got, err := runCmd(t, NewMetricsCmd())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(got, "Duration") {
-		t.Errorf("expected text output to contain 'Duration', got: %s", got)
+	if got != "total: 11\nfailed: 1\n" {
+		t.Errorf("--fields output = %q", got)
+	}
+}
+
+func TestMetrics_Validation(t *testing.T) {
+	srv, rec := newMockServer(t, nil)
+	setupCloudState(t, srv.URL)
+	for _, args := range [][]string{
+		{"--function", "fn-1"},
+		{"--since", "bogus"},
+		{"--status", "DONE"},
+	} {
+		_, err := runCmd(t, NewMetricsCmd(), args...)
+		requireExit(t, err, clierr.ExitUsage)
+	}
+	if _, err := runCmd(t, NewMetricsCmd(), "extra"); err == nil {
+		t.Error("metrics takes no arguments")
+	}
+	if n := len(rec.all()); n != 0 {
+		t.Errorf("validation failures must not call the API, got %d requests", n)
+	}
+}
+
+func TestMetrics_APIError(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/runs": jsonStatus(http.StatusBadRequest, v2BadRequest)})
+	setupCloudState(t, srv.URL)
+	_, err := runCmd(t, NewMetricsCmd())
+	requireErrContains(t, err, "querying runs")
+	requireErrContains(t, err, "bad request")
+
+	srv2, _ := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/runs": jsonStatus(http.StatusUnauthorized, v2Unauthorized)})
+	state.APIBaseURL = srv2.URL
+	_, err = runCmd(t, NewMetricsCmd())
+	requireExit(t, err, clierr.ExitAuth)
+}
+
+func TestMetrics_ComputeMetrics(t *testing.T) {
+	start := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	var runs []inngest.FunctionRun
+	for i := 1; i <= 100; i++ {
+		runs = append(runs, inngest.FunctionRun{Status: "COMPLETED", DurationMs: inngest.Millis(i * 10)})
+	}
+	end := start.Add(5 * time.Second)
+	runs = append(runs,
+		inngest.FunctionRun{Status: "FAILED", StartedAt: &start, EndedAt: &end},
+		inngest.FunctionRun{Status: "RUNNING", StartedAt: &start},
+		inngest.FunctionRun{Status: "CANCELLED", EndedAt: &end},
+	)
+	m := computeMetrics(runs, "7d", true)
+	if m.Period != "7d" || !m.Truncated || m.Total != 103 || m.Completed != 100 || m.Failed != 1 || m.Running != 1 || m.Cancelled != 1 {
+		t.Errorf("counts = %+v", m)
+	}
+	if m.Finished != 102 || m.SuccessRate != 98.0 || m.FailureRate != 1.0 {
+		t.Errorf("rates = %+v", m)
+	}
+	// 101 sorted samples: 10..1000 then 5000.
+	if m.DurationSamples != 101 || m.P50Ms != 510 || m.P90Ms != 910 || m.P99Ms != 1000 {
+		t.Errorf("percentiles = %+v", m)
+	}
+
+	if empty := computeMetrics(nil, "1h", false); empty != (runMetrics{Period: "1h"}) {
+		t.Errorf("empty = %+v", empty)
+	}
+	if one := computeMetrics([]inngest.FunctionRun{{Status: "COMPLETED", DurationMs: 42}}, "1h", false); one.P50Ms != 42 || one.P99Ms != 42 || one.SuccessRate != 100 {
+		t.Errorf("single = %+v", one)
+	}
+}
+
+func TestMetrics_Percent(t *testing.T) {
+	for _, tc := range []struct {
+		part, whole int
+		want        float64
+	}{{1, 3, 33.3}, {2, 3, 66.7}, {1, 8, 12.5}, {0, 5, 0}, {5, 5, 100}} {
+		if got := percent(tc.part, tc.whole); got != tc.want {
+			t.Errorf("percent(%d, %d) = %v, want %v", tc.part, tc.whole, got, tc.want)
+		}
+	}
+}
+
+// backlogRun returns a v2 run in app with function fn (no function when fn is empty).
+func backlogRun(id, status, app, fn string) string {
+	s := `{"id":"` + id + `","status":"` + status + `","app":{"id":"` + app + `"}`
+	if fn != "" {
+		s += `,"function":{"id":"` + fn + `","name":"Name ` + fn + `"}`
+	}
+	return s + "}"
+}
+
+func TestBacklog_GroupsAndSorts(t *testing.T) {
+	page := metricsRunsPage("", false,
+		backlogRun("r1", "QUEUED", "app-1", "fn-1"),
+		backlogRun("r2", "QUEUED", "app-2", "fn-1"),
+		backlogRun("r3", "RUNNING", "app-1", "fn-2"),
+		backlogRun("r4", "QUEUED", "app-1", "fn-1"),
+		backlogRun("r5", "RUNNING", "app-1", "fn-2"),
+		backlogRun("r6", "RUNNING", "app-1", "fn-1"),
+		backlogRun("r7", "RUNNING", "app-1", "fn-2"),
+		backlogRun("r8", "QUEUED", "app-3", ""),
+	)
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/runs": jsonOK(page)})
+	setupCloudState(t, srv.URL)
+
+	got, err := runCmd(t, NewBacklogCmd())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	q := rec.last(t).Query
+	if strings.Join(q["status"], ",") != "QUEUED,RUNNING" || q["limit"][0] != "100" || len(q["from"]) != 1 {
+		t.Errorf("query = %v", q)
+	}
+
+	items, pg := decodeList(t, got)
+	if pg["hasMore"] != false {
+		t.Errorf("page = %v", pg)
+	}
+	want := []struct {
+		fn, name, app          string
+		queued, running, total float64
+	}{
+		{"fn-1", "Name fn-1", "app-1", 2, 1, 3},
+		{"fn-2", "Name fn-2", "app-1", 0, 3, 3},
+		{"fn-1", "Name fn-1", "app-2", 1, 0, 1},
+		{"", "", "app-3", 1, 0, 1},
+	}
+	if len(items) != len(want) {
+		t.Fatalf("items = %v", items)
+	}
+	for i, w := range want {
+		it := items[i]
+		if it["functionId"] != w.fn || it["appId"] != w.app || it["queued"] != w.queued || it["running"] != w.running || it["total"] != w.total {
+			t.Errorf("item %d = %v, want %+v", i, it, w)
+		}
+		name, hasName := it["function"]
+		if (w.name == "" && hasName) || (w.name != "" && name != w.name) {
+			t.Errorf("item %d function = %v, want %q", i, name, w.name)
+		}
+	}
+}
+
+func TestBacklog_FiltersAndEmpty(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/runs": jsonOK(metricsRunsPage("", false))})
+	setupCloudState(t, srv.URL)
+
+	got, err := runCmd(t, NewBacklogCmd(), "--status", "queued", "--app", "app-1", "--function", "fn-1", "--since", "1h")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	q := rec.last(t).Query
+	if strings.Join(q["status"], ",") != "QUEUED" || q["appId"][0] != "app-1" || q["functionId"][0] != "fn-1" {
+		t.Errorf("query = %v", q)
+	}
+	from, err := time.Parse(time.RFC3339Nano, q["from"][0])
+	if err != nil || time.Since(from) < 59*time.Minute || time.Since(from) > 61*time.Minute {
+		t.Errorf("from = %v (%v), want ~1h ago", q["from"], err)
+	}
+	items, page := decodeList(t, got)
+	if len(items) != 0 || page["hasMore"] != false {
+		t.Errorf("items = %v page = %v", items, page)
+	}
+	if !strings.Contains(got, `"data": []`) {
+		t.Errorf("empty backlog must print an empty array:\n%s", got)
+	}
+}
+
+func TestBacklog_Truncated(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/runs": jsonOK(metricsSinglePage)})
+	setupCloudState(t, srv.URL)
+
+	got, stderr, err := runCmdStderr(t, NewBacklogCmd())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	items, page := decodeList(t, got)
+	if len(items) != 1 || items[0]["total"] != float64(maxPages) || items[0]["queued"] != float64(maxPages) {
+		t.Errorf("items = %v", items)
+	}
+	if page["hasMore"] != true || page["cursor"] != "more" || !strings.Contains(stderr, "continue with --after more") {
+		t.Errorf("page = %v stderr = %q", page, stderr)
 	}
 }
 
 func TestBacklog_TableOutput(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"RUNNING","function":{"id":"fn1","name":"Process Payment","slug":"fn1"},"trigger":{"eventName":"evt"}},{"id":"r2","status":"QUEUED","function":{"id":"fn1","name":"Process Payment","slug":"fn1"},"trigger":{"eventName":"evt"}}],"page":{"hasMore":false}}`),
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"GET /v2/runs": jsonOK(metricsRunsPage("", false, backlogRun("r1", "RUNNING", "app-1", "fn-1"))),
 	})
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputTable
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewBacklogCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	if !strings.Contains(got, "Process Payment") {
-		t.Errorf("expected table output to contain 'Process Payment', got: %s", got)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Additional tests for uncovered branches
-// ---------------------------------------------------------------------------
-
-// TestHealth_DevServerFail covers metrics.go:97-104 — DevMode=true but dev
-// server is not reachable, producing a "fail" result for the dev_server check.
-func TestHealth_DevServerFail(t *testing.T) {
-	// API mock returns valid functions so the API check passes.
-	srv := newMockServer(t,
-		nil, map[string]http.HandlerFunc{
-			"/v2/envs":     jsonOK(`{"data":[]}`),
-			"/api/v2/envs": jsonOK(`{"data":[]}`),
-		},
-	)
-	defer srv.Close()
-
-	// Create and immediately close a second server to get an unreachable URL.
-	closedSrv := newMockServer(t, nil, nil)
-	closedDevURL := closedSrv.URL
-	closedSrv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123", EventKey: "evt-key-123"}
-	state.Output = testOutputJSON
-	state.APIBaseURL = srv.URL
-	state.DevServer = closedDevURL // unreachable
-	state.DevMode = true           // forces dev_server check
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewHealthCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		// Expect error because dev_server is unreachable → allPassed=false
-		cmd.Execute()
-	})
-
-	if !strings.Contains(got, `"fail"`) {
-		t.Errorf("expected JSON output to contain status 'fail', got: %s", got)
-	}
-	if !strings.Contains(got, `"dev_server"`) {
-		t.Errorf("expected JSON output to contain 'dev_server' check, got: %s", got)
-	}
-	if !strings.Contains(got, "not reachable") {
-		t.Errorf("expected dev_server detail to mention 'not reachable', got: %s", got)
-	}
-}
-
-// TestHealth_TextWithFailAndWarn covers metrics.go:117-128 — text output icon
-// branches for "fail", "warn", and "Some checks failed" message.
-func TestHealth_TextWithFailAndWarn(t *testing.T) {
-	// Use a closed server for the API so the API check also fails.
-	closedSrv := newMockServer(t, nil, nil)
-	closedURL := closedSrv.URL
-	closedSrv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	// No signing key → fail, no event key → warn, API unreachable → fail,
-	// DevMode=true but dev server unreachable → fail
-	state.Config = &config.Config{}
-	state.Output = testOutputText
-	state.APIBaseURL = closedURL
-	state.DevServer = closedURL
-	state.DevMode = true
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewHealthCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		cmd.Execute() // will return error, we check stdout
-	})
-
-	// "fail" icon ✗ for signing_key, api, and dev_server
-	if !strings.Contains(got, "✗") {
-		t.Errorf("expected text output to contain fail icon '✗', got: %s", got)
-	}
-	// "warn" icon ! for event_key
-	if !strings.Contains(got, "!") {
-		t.Errorf("expected text output to contain warn icon '!', got: %s", got)
-	}
-	// "Some checks failed" message (allPassed=false)
-	if !strings.Contains(got, "Some checks failed") {
-		t.Errorf("expected text output to contain 'Some checks failed', got: %s", got)
-	}
-}
-
-// TestHealth_TextWithSkip covers metrics.go:121-122 — text output "skip" icon
-// when DevMode=false and dev server is not auto-detected.
-func TestHealth_TextWithSkip(t *testing.T) {
-	closedSrv := newMockServer(t, nil, nil)
-	closedURL := closedSrv.URL
-	closedSrv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	// signing_key + event_key configured so they pass; API will fail but that's ok.
-	state.Config = &config.Config{SigningKey: "signkey-test-123", EventKey: "evt-123"}
-	state.Output = testOutputText
-	state.APIBaseURL = closedURL
-	state.DevServer = closedURL
-	state.DevMode = false // not dev mode and server unreachable → "skip"
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewHealthCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		cmd.Execute()
-	})
-
-	// "skip" icon "-" for dev_server
-	if !strings.Contains(got, "-  dev_server") {
-		t.Errorf("expected text output to contain skip icon '-' for dev_server, got: %s", got)
-	}
-}
-
-// TestMetrics_ListRunsError covers metrics.go:187-189 — ListRuns returning an
-// error in the metrics command.
-func TestMetrics_ListRunsError(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonStatus(http.StatusUnauthorized, v2Unauthorized),
-	})
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputJSON
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewMetricsCmd()
-	cmd.SetArgs([]string{"--since", "1h"})
-	cmd.SilenceUsage = true
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	err := cmd.Execute()
-	if err == nil {
-		t.Fatal("expected error when ListRuns fails")
-	}
-	if !strings.Contains(err.Error(), "querying runs") {
-		t.Errorf("expected error about querying runs, got: %v", err)
-	}
-}
-
-// TestBacklog_ListRunsError covers metrics.go:330-332 — ListRuns returning an
-// error in the backlog command.
-func TestBacklog_ListRunsError(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonStatus(http.StatusUnauthorized, v2Unauthorized),
-	})
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputJSON
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewBacklogCmd()
-	cmd.SetArgs([]string{})
-	cmd.SilenceUsage = true
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	err := cmd.Execute()
-	if err == nil {
-		t.Fatal("expected error when ListRuns fails")
-	}
-	if !strings.Contains(err.Error(), "querying") {
-		t.Errorf("expected error about querying runs, got: %v", err)
-	}
-}
-
-// TestBacklog_TruncatedJSON covers metrics.go:341-347 (QUEUED pagination limit),
-// metrics.go:385-387 (sort comparison with 2+ entries), and metrics.go:407-410
-// (JSON truncation metadata).
-func TestBacklog_TruncatedJSON(t *testing.T) {
-	// hasNextPage:true forces pagination loop to hit maxPages limit.
-	// Two different functions so sort.Slice comparison executes.
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"RUNNING","function":{"id":"fn-a","name":"Func A","slug":"fn-a"},"trigger":{"eventName":"evt"}},{"id":"r2","status":"QUEUED","function":{"id":"fn-b","name":"Func B","slug":"fn-b"},"trigger":{"eventName":"evt"}}],"page":{"hasMore":false}}`),
-	})
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputJSON
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewBacklogCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
-	}
-
-	// With events-based API, truncation no longer happens. Verify entries are present.
-	if _, ok := result["entries"]; !ok {
-		t.Error("expected 'entries' key in output")
-	}
-	// Both function names should appear.
-	if !strings.Contains(got, "Func A") {
-		t.Errorf("expected output to contain 'Func A', got: %s", got)
-	}
-	if !strings.Contains(got, "Func B") {
-		t.Errorf("expected output to contain 'Func B', got: %s", got)
-	}
-}
-
-// TestBacklog_TruncatedText covers metrics.go:397-400 — truncated text output
-// for the backlog command.
-func TestBacklog_TruncatedText(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"RUNNING","function":{"id":"fn-a","name":"Func A","slug":"fn-a"},"trigger":{"eventName":"evt"}}],"page":{"hasMore":false}}`),
-	})
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputText
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewBacklogCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	// With events-based API, truncation no longer happens. Just verify function name is present.
-	if !strings.Contains(got, "Func A") {
-		t.Errorf("expected text output to contain 'Func A', got: %s", got)
-	}
-}
-
-// TestMetrics_NoDurations covers metrics.go:236-238 — the percentile function
-// returns 0 when there are no duration samples (runs without startedAt/endedAt).
-func TestMetrics_NoDurations(t *testing.T) {
-	// Runs without startedAt/endedAt → no duration samples.
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"RUNNING","function":{"id":"fn1","name":"fn1","slug":"fn1"}},{"id":"r2","status":"QUEUED","function":{"id":"fn1","name":"fn1","slug":"fn1"}}],"page":{"hasMore":false}}`),
-	})
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputJSON
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewMetricsCmd()
-	cmd.SetArgs([]string{"--since", "1h"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
-	}
-
-	// With no durations, the result should not have p50/p90/p99 keys.
-	if _, ok := result["durationSamples"]; ok {
-		t.Errorf("expected no 'durationSamples' key when no timing data, got: %v", result["durationSamples"])
-	}
-	if total, ok := result["total"].(float64); !ok || total != 2 {
-		t.Errorf("expected total=2, got %v", result["total"])
-	}
-}
-
-// TestBacklog_TableWithEntries covers metrics.go:414-416 — table format output
-// for backlog when there are entries (non-empty, non-JSON, non-text path).
-// The existing TestBacklog_TableOutput test may hit FormatTable but the sort
-// comparison at line 385-387 was uncovered due to only 1 unique function.
-// This test uses 2 functions so the comparator runs.
-func TestBacklog_TableWithEntries(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"RUNNING","function":{"id":"fn-a","name":"Func A","slug":"fn-a"},"trigger":{"eventName":"evt"}},{"id":"r2","status":"RUNNING","function":{"id":"fn-b","name":"Func B","slug":"fn-b"},"trigger":{"eventName":"evt"}}],"page":{"hasMore":false}}`),
-	})
-	defer srv.Close()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{SigningKey: "signkey-test-123"}
-	state.Output = testOutputTable
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.DevMode = false
-	state.AppVersion = testAppVersion
-	state.Env = ""
-
-	cmd := NewBacklogCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	if !strings.Contains(got, "Func A") {
-		t.Errorf("expected table output to contain 'Func A', got: %s", got)
-	}
-	if !strings.Contains(got, "Func B") {
-		t.Errorf("expected table output to contain 'Func B', got: %s", got)
-	}
-}
-
-// TestComputeMetrics_Truncated verifies the truncation flags are recorded when
-// the caller reports that results were cut short.
-func TestComputeMetrics_Truncated(t *testing.T) {
-	started := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	ended := started.Add(2 * time.Second)
-	runs := []inngest.FunctionRun{
-		{ID: "r1", Status: "COMPLETED", StartedAt: &started, EndedAt: &ended},
-		{ID: "r2", Status: "FAILED"},
-	}
-
-	result := computeMetrics(runs, "24h", true)
-
-	if v, ok := result["truncated"].(bool); !ok || !v {
-		t.Errorf("expected truncated=true, got %v", result["truncated"])
-	}
-	if v, ok := result["truncatedAt"].(int); !ok || v != 2 {
-		t.Errorf("expected truncatedAt=2, got %v", result["truncatedAt"])
-	}
-}
-
-// TestComputeMetrics_NotTruncated verifies the flags are absent otherwise.
-func TestComputeMetrics_NotTruncated(t *testing.T) {
-	result := computeMetrics([]inngest.FunctionRun{{ID: "r1", Status: "COMPLETED"}}, "24h", false)
-
-	if _, ok := result["truncated"]; ok {
-		t.Error("expected no truncated key when not truncated")
-	}
-	if _, ok := result["truncatedAt"]; ok {
-		t.Error("expected no truncatedAt key when not truncated")
-	}
-}
-
-// TestPrintMetricsText_TruncatedNote covers the truncation note branch.
-func TestPrintMetricsText_TruncatedNote(t *testing.T) {
-	started := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	ended := started.Add(time.Second)
-	runs := []inngest.FunctionRun{
-		{ID: "r1", Status: "COMPLETED", StartedAt: &started, EndedAt: &ended},
-	}
-
-	out := captureStdout(t, func() {
-		printMetricsText(computeMetrics(runs, "24h", true))
-	})
-
-	if !strings.Contains(out, "results truncated at 1 runs") {
-		t.Errorf("expected truncation note in output, got:\n%s", out)
-	}
-	// Duration percentiles should also render for the sampled run.
-	if !strings.Contains(out, "P50:") {
-		t.Errorf("expected duration percentiles in output, got:\n%s", out)
-	}
-}
-
-// TestPrintMetricsText_NoTruncationNote verifies the note is omitted otherwise.
-func TestPrintMetricsText_NoTruncationNote(t *testing.T) {
-	out := captureStdout(t, func() {
-		printMetricsText(computeMetrics([]inngest.FunctionRun{{ID: "r1", Status: "COMPLETED"}}, "1h", false))
-	})
-
-	if strings.Contains(out, "truncated") {
-		t.Errorf("expected no truncation note, got:\n%s", out)
-	}
-}
-
-// TestMetrics_FollowsCursorAcrossPages proves paginateRuns really follows
-// page.cursor: two pages of runs must both be counted and the second request
-// must carry the cursor from the first response.
-func TestMetrics_FollowsCursorAcrossPages(t *testing.T) {
-	var cursors []string
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": func(w http.ResponseWriter, r *http.Request) {
-			cursors = append(cursors, r.URL.Query().Get("cursor"))
-			if r.URL.Query().Get("limit") != "100" {
-				t.Errorf("expected limit=100 for aggregation, got %q", r.URL.RawQuery)
-			}
-			if len(cursors) == 1 {
-				jsonOK(`{"data":[{"id":"r1","status":"COMPLETED","durationMs":"10"}],"page":{"cursor":"page-2","hasMore":true}}`)(w, r)
-				return
-			}
-			jsonOK(`{"data":[{"id":"r2","status":"FAILED","durationMs":"20"}],"page":{"hasMore":false}}`)(w, r)
-		},
-	})
-	defer srv.Close()
 	setupCloudState(t, srv.URL)
+	state.Output = testOutputTable
 
-	cmd := NewMetricsCmd()
-	cmd.SetArgs([]string{"--since", "1h"})
-	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetErr(&bytes.Buffer{})
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
+	got, err := runCmd(t, NewBacklogCmd())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{"FUNCTION_ID", "APP_ID", "QUEUED", "RUNNING", "TOTAL", "fn-1", "Name fn-1"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("table missing %q:\n%s", want, got)
 		}
-	})
-
-	if len(cursors) != 2 || cursors[0] != "" || cursors[1] != "page-2" {
-		t.Fatalf("cursors sent = %q, want [\"\" \"page-2\"]", cursors)
-	}
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("parse: %v\n%s", err, got)
-	}
-	if result["total"] != float64(2) || result["completed"] != float64(1) || result["failed"] != float64(1) {
-		t.Errorf("expected both pages aggregated, got %v", result)
-	}
-	if _, ok := result["truncated"]; ok {
-		t.Error("two pages must not be reported as truncated")
 	}
 }
 
-// TestMetrics_TruncatesAtMaxPages proves the safety cap: a server that always
-// reports more pages stops after maxPages requests, warns on stderr, and the
-// JSON output flags the result as truncated.
-func TestMetrics_TruncatesAtMaxPages(t *testing.T) {
-	requests := 0
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": func(w http.ResponseWriter, r *http.Request) {
-			requests++
-			jsonOK(`{"data":[{"id":"r","status":"COMPLETED"}],"page":{"cursor":"again","hasMore":true}}`)(w, r)
-		},
-	})
-	defer srv.Close()
+func TestBacklog_ValidationAndErrors(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/runs": jsonStatus(http.StatusBadRequest, v2BadRequest)})
 	setupCloudState(t, srv.URL)
-
-	cmd := NewMetricsCmd()
-	cmd.SetArgs([]string{"--since", "1h"})
-	var stderr bytes.Buffer
-	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetErr(&stderr)
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	if requests != maxPages {
-		t.Errorf("requests = %d, want exactly maxPages (%d)", requests, maxPages)
+	for _, args := range [][]string{
+		{"--function", "fn-1"},
+		{"--since", "yesterday"},
+		{"--status", "BOGUS"},
+		{"--status", "queued,failed"},
+	} {
+		_, err := runCmd(t, NewBacklogCmd(), args...)
+		requireExit(t, err, clierr.ExitUsage)
 	}
-	if !strings.Contains(stderr.String(), "pagination limit reached") {
-		t.Errorf("expected truncation warning on stderr, got %q", stderr.String())
+	if got := len(rec.all()); got != 0 {
+		t.Errorf("invalid filters made %d requests", got)
 	}
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("parse: %v\n%s", err, got)
-	}
-	if result["truncated"] != true || result["truncatedAt"] != float64(maxPages) {
-		t.Errorf("expected truncated=true truncatedAt=%d, got %v", maxPages, result)
+	_, err := runCmd(t, NewBacklogCmd())
+	requireErrContains(t, err, "querying runs")
+	if _, err := runCmd(t, NewBacklogCmd(), "extra"); err == nil {
+		t.Error("backlog takes no arguments")
 	}
 }
 
-// TestBacklog_PaginationTruncation covers the truncation branches of the
-// backlog command. The server always reports another page, so paginateRuns
-// stops at its maxPages cap and flags the result as truncated.
-func TestBacklog_PaginationTruncation(t *testing.T) {
-	alwaysMore := jsonOK(`{"data":[{"id":"r1","status":"RUNNING","function":{"id":"fn-a","name":"Func A","slug":"fn-a"},"trigger":{"eventName":"evt"}}],"page":{"hasMore":true,"cursor":"next"}}`)
-
-	t.Run("text output warns", func(t *testing.T) {
-		srv := newMockServer(t, nil, map[string]http.HandlerFunc{"/v2/runs": alwaysMore})
-		defer srv.Close()
-		setupCloudState(t, srv.URL)
-		state.Output = testOutputText
-
-		var buf bytes.Buffer
-		cmd := NewBacklogCmd()
-		cmd.SetArgs([]string{})
-		cmd.SetOut(&buf)
-		cmd.SetErr(&buf)
-
-		got := captureStdout(t, func() {
-			if err := cmd.Execute(); err != nil {
-				t.Fatalf("backlog returned error: %v", err)
-			}
-		})
-
-		if !strings.Contains(got, "results truncated at") {
-			t.Errorf("expected a truncation note in text output, got:\n%s", got)
+func TestBacklog_GroupRunsByFunction(t *testing.T) {
+	if got := groupRunsByFunction(nil); got == nil || len(got) != 0 {
+		t.Errorf("empty = %#v, want a non-nil empty slice", got)
+	}
+	runs := []inngest.FunctionRun{
+		{Status: "FAILED", AppID: "a", FunctionID: "f"},
+		{Status: "QUEUED", AppID: "a", FunctionID: "f", Function: &inngest.FunctionRef{Name: "ignored later"}},
+		{Status: "RUNNING", AppID: "b", FunctionID: "g", Function: &inngest.FunctionRef{Name: "G"}},
+		{Status: "RUNNING", AppID: "b", FunctionID: "g"},
+		{Status: "QUEUED", AppID: "b", FunctionID: "g"},
+	}
+	got := groupRunsByFunction(runs)
+	want := []backlogEntry{
+		{FunctionID: "g", Function: "G", AppID: "b", Queued: 1, Running: 2, Total: 3},
+		{FunctionID: "f", AppID: "a", Queued: 1, Running: 0, Total: 2},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("entry %d = %+v, want %+v", i, got[i], want[i])
 		}
-		if !strings.Contains(buf.String(), "pagination limit reached") {
-			t.Errorf("expected a pagination warning on stderr, got:\n%s", buf.String())
-		}
-	})
-
-	t.Run("json output carries the flags", func(t *testing.T) {
-		srv := newMockServer(t, nil, map[string]http.HandlerFunc{"/v2/runs": alwaysMore})
-		defer srv.Close()
-		setupCloudState(t, srv.URL)
-		state.Output = testOutputJSON
-
-		cmd := NewBacklogCmd()
-		cmd.SetArgs([]string{})
-		cmd.SetOut(&bytes.Buffer{})
-		cmd.SetErr(&bytes.Buffer{})
-
-		got := captureStdout(t, func() {
-			if err := cmd.Execute(); err != nil {
-				t.Fatalf("backlog returned error: %v", err)
-			}
-		})
-
-		var result map[string]any
-		if err := json.Unmarshal([]byte(got), &result); err != nil {
-			t.Fatalf("output is not valid JSON: %v\n%s", err, got)
-		}
-		if result["truncated"] != true {
-			t.Errorf("truncated = %v, want true", result["truncated"])
-		}
-		if _, ok := result["truncatedAt"]; !ok {
-			t.Error("expected a truncatedAt field in JSON output")
-		}
-	})
+	}
 }

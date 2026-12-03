@@ -195,7 +195,7 @@ Version: `v1.10.2`
 
 ## github.com/spf13/pflag
 
-Version: `v1.0.10`
+Version: `v1.1.0`
 
 ```
 Copyright (c) 2012 Alex Ogier. All rights reserved.
@@ -232,7 +232,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## golang.org/x/term
 
-Version: `v0.46.0`
+Version: `v0.48.0`
 
 ```
 Copyright 2009 The Go Authors.
@@ -268,7 +268,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## golang.org/x/sys
 
-Version: `v0.48.0`
+Version: `v0.50.0`
 
 ```
 Copyright 2009 The Go Authors.

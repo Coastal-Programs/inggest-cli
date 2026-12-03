@@ -49,7 +49,16 @@ func (c *Client) RawRequest(ctx context.Context, method, path string, body []byt
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := c.do(req)
+	var resp *http.Response
+	if strings.HasPrefix(path, "/v1/") {
+		cred, credErr := c.v1Credential()
+		if credErr != nil {
+			return nil, credErr
+		}
+		resp, err = c.doAuth(req, cred)
+	} else {
+		resp, err = c.do(req)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("inngest: %s %s: %w", method, path, err)
 	}

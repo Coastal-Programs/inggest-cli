@@ -41,14 +41,32 @@ try {
   process.exit(1);
 }
 
-const { spawnSync } = require("child_process");
-const result = spawnSync(binaryPath, process.argv.slice(2), {
+const { spawn } = require("child_process");
+const { constants } = require("os");
+
+const child = spawn(binaryPath, process.argv.slice(2), {
   shell: false,
   stdio: "inherit",
 });
 
-if (result.error) {
-  throw result.error;
+// Forward termination signals so Ctrl+C and `kill` reach the CLI, which
+// cancels in-flight requests and exits 2.
+const forwarded =
+  platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
+for (const signal of forwarded) {
+  process.on(signal, () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill(signal);
+    }
+  });
 }
 
-process.exitCode = result.status ?? 1;
+child.on("error", (err) => {
+  console.error(`Failed to start the Inngest CLI (${binaryPath}): ${err.message}`);
+  process.exit(1);
+});
+
+child.on("exit", (code, signal) => {
+  // Mirror shell convention: a process killed by signal N exits 128+N.
+  process.exitCode = signal ? 128 + (constants.signals[signal] ?? 0) : (code ?? 1);
+});

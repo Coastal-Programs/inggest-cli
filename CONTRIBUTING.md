@@ -41,10 +41,10 @@ everyone.
 
 ### Prerequisites
 
-- **Go** — the version in `go.mod` (currently 1.26.8) or later
+- **Go** — the version in `go.mod` (currently 1.27.4) or later
 - **Make**
 - **Git**
-- **golangci-lint** — required for `make lint` and `make check`
+- **golangci-lint** — not needed locally; `make lint` and `make check` run the pinned version (`GOLANGCI_LINT_VERSION` in the `Makefile`) via `go run`
 - **lefthook** — optional, for git hooks
 
 ### Build and test

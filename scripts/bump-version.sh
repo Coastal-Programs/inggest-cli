@@ -15,7 +15,7 @@ if [ -z "${VERSION}" ]; then
 fi
 
 # Validate semver-ish (digits + dots, optional pre-release)
-if ! echo "${VERSION}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]'; then
+if ! echo "${VERSION}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
   echo "Error: version must be semver (e.g. 1.2.3)" >&2
   exit 1
 fi

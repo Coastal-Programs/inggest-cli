@@ -7,7 +7,7 @@ description: Run vet and lint, then spawn parallel agents to fix all issues
 
 ```bash
 go vet ./... 2>&1
-golangci-lint run ./... 2>&1
+make lint 2>&1
 ```
 
 ## Step 2: Collect and group errors

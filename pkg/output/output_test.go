@@ -3,7 +3,7 @@ package output_test
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -58,269 +58,280 @@ func captureStderr(t *testing.T, fn func()) string {
 	return <-done
 }
 
-type testRow struct {
-	Name  string
-	Value int
+// withFields sets the global --fields projection for one test.
+func withFields(t *testing.T, f ...string) {
+	t.Helper()
+	output.SetFields(f)
+	t.Cleanup(func() { output.SetFields(nil) })
 }
 
-// --- Print: JSON format ---
+type item struct {
+	ID       string            `json:"id"`
+	Status   string            `json:"status"`
+	Count    int               `json:"count"`
+	Nested   map[string]string `json:"nested,omitempty"`
+	OK       bool              `json:"ok"`
+	Optional *string           `json:"optional"`
+}
 
-func TestPrint_JSON(t *testing.T) {
-	data := testRow{Name: "foo", Value: 42}
+func mustPrint(t *testing.T, data any, format output.Format) string {
+	t.Helper()
+	got, err := captureStdout(t, func() error { return output.Print(data, format) })
+	if err != nil {
+		t.Fatalf("Print: %v", err)
+	}
+	return got
+}
+
+func TestParseFormat(t *testing.T) {
+	for _, in := range []string{"json", "TEXT", " table "} {
+		if _, err := output.ParseFormat(in); err != nil {
+			t.Errorf("ParseFormat(%q) = %v", in, err)
+		}
+	}
+	if _, err := output.ParseFormat("yaml"); err == nil || !strings.Contains(err.Error(), "yaml") {
+		t.Errorf("ParseFormat(yaml) error = %v", err)
+	}
+}
+
+func TestPrint_JSONKeepsFieldOrderAndExactNumbers(t *testing.T) {
+	got := mustPrint(t, map[string]any{"b": 1, "a": json.Number("12345678901234567890")}, output.FormatJSON)
+	if !strings.Contains(got, "12345678901234567890") {
+		t.Errorf("number lost precision: %s", got)
+	}
+	got = mustPrint(t, item{ID: "r1", Status: "OK"}, output.FormatJSON)
+	if strings.Index(got, `"id"`) > strings.Index(got, `"status"`) {
+		t.Errorf("struct field order not preserved: %s", got)
+	}
+}
+
+func TestPrint_DefaultFormatIsJSON(t *testing.T) {
+	got := mustPrint(t, map[string]int{"a": 1}, output.Format("other"))
+	var m map[string]int
+	if err := json.Unmarshal([]byte(got), &m); err != nil || m["a"] != 1 {
+		t.Errorf("expected JSON, got %q", got)
+	}
+}
+
+func TestPrint_UnmarshalableValue(t *testing.T) {
+	if _, err := captureStdout(t, func() error { return output.Print(math.Inf(1), output.FormatJSON) }); err == nil {
+		t.Error("expected an error for +Inf")
+	}
+	if _, err := captureStdout(t, func() error { return output.Print(make(chan int), output.FormatJSON) }); err == nil {
+		t.Error("expected an error for a channel")
+	}
+}
+
+func TestPrint_TextObjectUsesJSONKeysAndEncodesNested(t *testing.T) {
+	got := mustPrint(t, item{ID: "r1", Status: "OK", Count: 2, Nested: map[string]string{"k": "v"}, OK: true}, output.FormatText)
+	for _, want := range []string{"id: r1\n", "status: OK\n", "count: 2\n", `nested: {"k":"v"}`, "ok: true\n", "optional: \n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("text output missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestPrint_TextArrayOfObjectsAndScalars(t *testing.T) {
+	got := mustPrint(t, []item{{ID: "a"}, {ID: "b"}}, output.FormatText)
+	if !strings.Contains(got, "id: a\n") || !strings.Contains(got, "\n\nid: b\n") {
+		t.Errorf("expected blank-line separated blocks:\n%s", got)
+	}
+	got = mustPrint(t, []any{"x", 1, nil}, output.FormatText)
+	if got != "x\n1\n\n" {
+		t.Errorf("scalar lines = %q", got)
+	}
+	got = mustPrint(t, "plain", output.FormatText)
+	if got != "plain\n" {
+		t.Errorf("scalar = %q", got)
+	}
+}
+
+func TestPrint_TableHeadersAndCells(t *testing.T) {
+	got := mustPrint(t, []item{{ID: "r1", Status: "OK", Nested: map[string]string{"k": "v"}}, {ID: "r2", Status: "FAILED"}}, output.FormatTable)
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected header + 2 rows, got:\n%s", got)
+	}
+	for _, h := range []string{"ID", "STATUS", "COUNT", "NESTED", "OK", "OPTIONAL"} {
+		if !strings.Contains(lines[0], h) {
+			t.Errorf("header missing %s: %q", h, lines[0])
+		}
+	}
+	if !strings.Contains(lines[1], `{"k":"v"}`) {
+		t.Errorf("nested value not JSON-encoded: %q", lines[1])
+	}
+}
+
+func TestPrint_TableCamelCaseHeaders(t *testing.T) {
+	got := mustPrint(t, []map[string]any{{"functionId": "f", "ID": "x"}}, output.FormatTable)
+	if !strings.Contains(got, "FUNCTION_ID") || !strings.Contains(got, "ID") {
+		t.Errorf("headers = %q", got)
+	}
+}
+
+func TestPrint_TableFallsBackToText(t *testing.T) {
+	if got := mustPrint(t, []string{"a", "b"}, output.FormatTable); got != "a\nb\n" {
+		t.Errorf("scalar slice = %q", got)
+	}
+	if got := mustPrint(t, []any{map[string]int{"a": 1}, "x"}, output.FormatTable); !strings.Contains(got, "a: 1") {
+		t.Errorf("mixed slice = %q", got)
+	}
+	if got := mustPrint(t, []item{}, output.FormatTable); got != "" {
+		t.Errorf("empty slice = %q", got)
+	}
+	if got := mustPrint(t, item{ID: "x"}, output.FormatTable); !strings.Contains(got, "id: x") {
+		t.Errorf("object = %q", got)
+	}
+}
+
+func TestNewList_NilBecomesEmpty(t *testing.T) {
+	var nilSlice []item
+	got := mustPrint(t, output.NewList(nilSlice, output.Page{}), output.FormatJSON)
+	if !strings.Contains(got, `"data": []`) || !strings.Contains(got, `"hasMore": false`) {
+		t.Errorf("envelope = %s", got)
+	}
+	got = mustPrint(t, output.NewList(nil, output.Page{}), output.FormatJSON)
+	if !strings.Contains(got, `"data": []`) {
+		t.Errorf("nil items = %s", got)
+	}
+	if strings.Contains(got, "cursor") {
+		t.Errorf("empty cursor must be omitted: %s", got)
+	}
+}
+
+func TestPrintList_JSONEnvelope(t *testing.T) {
 	got, err := captureStdout(t, func() error {
-		return output.Print(data, output.FormatJSON)
+		return output.PrintList([]item{{ID: "a"}}, output.Page{Cursor: "c1", HasMore: true}, output.FormatJSON, nil)
 	})
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	var result testRow
-	if err := json.Unmarshal([]byte(strings.TrimSpace(got)), &result); err != nil {
-		t.Fatalf("output is not valid JSON: %v\noutput: %q", err, got)
+	var env struct {
+		Data []item `json:"data"`
+		Page struct {
+			Cursor  string `json:"cursor"`
+			HasMore bool   `json:"hasMore"`
+		} `json:"page"`
 	}
-	if result.Name != "foo" || result.Value != 42 {
-		t.Errorf("got %+v, want {Name:foo Value:42}", result)
+	if err := json.Unmarshal([]byte(got), &env); err != nil {
+		t.Fatalf("not JSON: %v\n%s", err, got)
 	}
-}
-
-func TestPrint_JSON_Unmarshalable(t *testing.T) {
-	_, err := captureStdout(t, func() error {
-		return output.Print(make(chan int), output.FormatJSON)
-	})
-	if err == nil {
-		t.Error("expected error for un-marshalable type, got nil")
+	if len(env.Data) != 1 || env.Page.Cursor != "c1" || !env.Page.HasMore {
+		t.Errorf("envelope = %+v", env)
 	}
 }
 
-func TestPrint_DefaultFormat_IsJSON(t *testing.T) {
-	data := testRow{Name: "default", Value: 0}
-	got, err := captureStdout(t, func() error {
-		return output.Print(data, output.Format("unknown"))
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	var result map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(got)), &result); err != nil {
-		t.Fatalf("unknown format should fall back to JSON, got: %q", got)
-	}
-}
-
-// --- Print: text format ---
-
-func TestPrint_Text_Slice(t *testing.T) {
-	got, err := captureStdout(t, func() error {
-		return output.Print([]string{"alpha", "beta"}, output.FormatText)
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(got, "alpha") || !strings.Contains(got, "beta") {
-		t.Errorf("expected alpha and beta in output, got: %q", got)
-	}
-	lines := strings.Split(strings.TrimRight(got, "\n"), "\n")
-	if len(lines) != 2 {
-		t.Errorf("expected 2 lines, got %d: %q", len(lines), got)
-	}
-}
-
-func TestPrint_Text_Struct(t *testing.T) {
-	got, err := captureStdout(t, func() error {
-		return output.Print(testRow{Name: "bar", Value: 7}, output.FormatText)
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(got, "Name: bar") {
-		t.Errorf("expected 'Name: bar', got: %q", got)
-	}
-	if !strings.Contains(got, "Value: 7") {
-		t.Errorf("expected 'Value: 7', got: %q", got)
-	}
-}
-
-func TestPrint_Text_PointerToStruct(t *testing.T) {
-	got, err := captureStdout(t, func() error {
-		return output.Print(&testRow{Name: "ptr", Value: 99}, output.FormatText)
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(got, "Name: ptr") {
-		t.Errorf("expected 'Name: ptr', got: %q", got)
-	}
-}
-
-func TestPrint_Text_Map(t *testing.T) {
-	got, err := captureStdout(t, func() error {
-		return output.Print(map[string]string{"key": "val"}, output.FormatText)
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(got, "key: val") {
-		t.Errorf("expected 'key: val', got: %q", got)
-	}
-}
-
-// TestPrint_Text_Map_SortedKeys pins the deterministic key order of text map
-// output. Go randomises map iteration, so the keys are inserted out of order
-// and the whole run is repeated to make an accidental pass unlikely.
-func TestPrint_Text_Map_SortedKeys(t *testing.T) {
-	in := map[string]string{"zeta": "3", "alpha": "1", "mu": "2"}
-	want := "alpha: 1\nmu: 2\nzeta: 3\n"
-
-	for range 20 {
-		got, err := captureStdout(t, func() error {
-			return output.Print(in, output.FormatText)
+func TestPrintList_TableUsesRowsAndHintsNextPage(t *testing.T) {
+	type row struct{ Name string }
+	var got string
+	stderr := captureStderr(t, func() {
+		got, _ = captureStdout(t, func() error {
+			return output.PrintList([]item{{ID: "a"}}, output.Page{Cursor: "c1", HasMore: true}, output.FormatTable, []row{{Name: "pretty"}})
 		})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+	})
+	if !strings.Contains(got, "NAME") || !strings.Contains(got, "pretty") {
+		t.Errorf("table should use rows: %q", got)
+	}
+	if !strings.Contains(stderr, "--after c1") {
+		t.Errorf("stderr hint = %q", stderr)
+	}
+}
+
+func TestPrintList_TextPrintsItems(t *testing.T) {
+	got, _ := captureStdout(t, func() error {
+		return output.PrintList([]item{{ID: "a"}}, output.Page{}, output.FormatText, nil)
+	})
+	if !strings.Contains(got, "id: a") || strings.Contains(got, "hasMore") {
+		t.Errorf("text list = %q", got)
+	}
+}
+
+func TestPrintList_UnmarshalableItems(t *testing.T) {
+	if _, err := captureStdout(t, func() error {
+		return output.PrintList([]any{make(chan int)}, output.Page{}, output.FormatText, nil)
+	}); err == nil {
+		t.Error("expected an error")
+	}
+}
+
+func TestFields_ProjectsObjectsListsAndArrays(t *testing.T) {
+	withFields(t, "status", "id", "missing")
+	if !output.HasFields() || len(output.Fields()) != 3 {
+		t.Fatal("fields not set")
+	}
+
+	got := mustPrint(t, item{ID: "r1", Status: "OK", Count: 3}, output.FormatJSON)
+	if strings.Contains(got, "count") || !strings.Contains(got, `"missing": null`) {
+		t.Errorf("object projection = %s", got)
+	}
+	if strings.Index(got, `"status"`) > strings.Index(got, `"id"`) {
+		t.Errorf("projection must follow --fields order: %s", got)
+	}
+
+	got = mustPrint(t, output.NewList([]item{{ID: "a", Count: 1}}, output.Page{HasMore: true, Cursor: "c"}), output.FormatJSON)
+	if strings.Contains(got, "count") || !strings.Contains(got, `"hasMore": true`) {
+		t.Errorf("list projection = %s", got)
+	}
+
+	got = mustPrint(t, []any{item{ID: "a"}, "scalar"}, output.FormatJSON)
+	if strings.Contains(got, "count") || !strings.Contains(got, "scalar") {
+		t.Errorf("array projection = %s", got)
+	}
+
+	if got = mustPrint(t, "scalar", output.FormatJSON); strings.TrimSpace(got) != `"scalar"` {
+		t.Errorf("scalar projection = %s", got)
+	}
+}
+
+func TestFields_TableIgnoresRows(t *testing.T) {
+	withFields(t, "id")
+	type row struct{ Name string }
+	got, _ := captureStdout(t, func() error {
+		return output.PrintList([]item{{ID: "a"}}, output.Page{}, output.FormatTable, []row{{Name: "pretty"}})
+	})
+	if strings.Contains(got, "pretty") || !strings.Contains(got, "ID") {
+		t.Errorf("--fields must project the real items: %q", got)
+	}
+}
+
+func TestPrintLine_NDJSON(t *testing.T) {
+	withFields(t, "id")
+	got, err := captureStdout(t, func() error { return output.PrintLine(item{ID: "a", Status: "x"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "{\"id\":\"a\"}\n" {
+		t.Errorf("PrintLine = %q", got)
+	}
+	if _, err := captureStdout(t, func() error { return output.PrintLine(make(chan int)) }); err == nil {
+		t.Error("expected an error")
+	}
+}
+
+func TestPrintError(t *testing.T) {
+	info := output.ErrorInfo{Message: "boom", Code: "not_found", Status: 404, ExitCode: 5}
+	got := captureStderr(t, func() { output.PrintError(info, output.FormatJSON) })
+	var payload struct {
+		Error output.ErrorInfo `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(got), &payload); err != nil {
+		t.Fatalf("stderr not JSON: %v\n%s", err, got)
+	}
+	if payload.Error != info {
+		t.Errorf("payload = %+v", payload.Error)
+	}
+	if strings.Count(got, "\n") != 1 {
+		t.Errorf("error JSON must be a single line: %q", got)
+	}
+
+	for _, f := range []output.Format{output.FormatText, output.FormatTable} {
+		if got := captureStderr(t, func() { output.PrintError(info, f) }); got != "Error: boom\n" {
+			t.Errorf("%s error = %q", f, got)
 		}
-		if got != want {
-			t.Fatalf("map keys not sorted:\ngot:  %q\nwant: %q", got, want)
-		}
 	}
-}
 
-func TestPrint_Text_Scalar(t *testing.T) {
-	got, err := captureStdout(t, func() error {
-		return output.Print("hello", output.FormatText)
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(got, "hello") {
-		t.Errorf("expected 'hello', got: %q", got)
-	}
-}
-
-// --- Print: table format ---
-
-func TestPrint_Table_StructSlice(t *testing.T) {
-	rows := []testRow{
-		{Name: "foo", Value: 1},
-		{Name: "bar", Value: 2},
-	}
-	got, err := captureStdout(t, func() error {
-		return output.Print(rows, output.FormatTable)
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	lines := strings.Split(strings.TrimRight(got, "\n"), "\n")
-	if len(lines) < 3 {
-		t.Fatalf("expected at least 3 lines (header + 2 rows), got %d: %q", len(lines), got)
-	}
-	if !strings.Contains(lines[0], "NAME") || !strings.Contains(lines[0], "VALUE") {
-		t.Errorf("header line missing column names: %q", lines[0])
-	}
-	if !strings.Contains(lines[1], "foo") {
-		t.Errorf("expected 'foo' in row 1: %q", lines[1])
-	}
-	if !strings.Contains(lines[2], "bar") {
-		t.Errorf("expected 'bar' in row 2: %q", lines[2])
-	}
-}
-
-func TestPrint_Table_PointerSlice(t *testing.T) {
-	rows := []*testRow{
-		{Name: "ptr1", Value: 10},
-		{Name: "ptr2", Value: 20},
-	}
-	got, err := captureStdout(t, func() error {
-		return output.Print(rows, output.FormatTable)
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(got, "NAME") || !strings.Contains(got, "ptr1") {
-		t.Errorf("expected table with NAME header and ptr1 row, got: %q", got)
-	}
-}
-
-func TestPrint_Table_EmptySlice(t *testing.T) {
-	got, err := captureStdout(t, func() error {
-		return output.Print([]testRow{}, output.FormatTable)
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if strings.TrimSpace(got) != "" {
-		t.Errorf("expected empty output for empty slice, got: %q", got)
-	}
-}
-
-func TestPrint_Table_NonStructSlice_FallsBackToText(t *testing.T) {
-	got, err := captureStdout(t, func() error {
-		return output.Print([]string{"x", "y"}, output.FormatTable)
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(got, "x") || !strings.Contains(got, "y") {
-		t.Errorf("expected x and y in fallback text output, got: %q", got)
-	}
-}
-
-func TestPrint_Table_PointerToSlice(t *testing.T) {
-	rows := []testRow{
-		{Name: "a", Value: 1},
-		{Name: "b", Value: 2},
-	}
-	got, err := captureStdout(t, func() error {
-		return output.Print(&rows, output.FormatTable)
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(got, "NAME") || !strings.Contains(got, "a") || !strings.Contains(got, "b") {
-		t.Errorf("expected table with NAME header and rows a/b, got: %q", got)
-	}
-}
-
-func TestPrint_Text_SliceWithUnmarshalableElement(t *testing.T) {
-	got, err := captureStdout(t, func() error {
-		return output.Print([]any{make(chan int)}, output.FormatText)
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	// formatValue falls back to fmt.Sprintf for chan, which produces something like "0xc..."
-	if strings.TrimSpace(got) == "" {
-		t.Error("expected non-empty output for chan element")
-	}
-}
-
-// --- PrintError ---
-
-func TestPrintError_WithError(t *testing.T) {
-	got := captureStderr(t, func() {
-		output.PrintError("something went wrong", errors.New("underlying cause"))
-	})
-	var payload map[string]string
-	if err := json.Unmarshal([]byte(strings.TrimSpace(got)), &payload); err != nil {
-		t.Fatalf("stderr is not valid JSON: %v\noutput: %q", err, got)
-	}
-	if payload["error"] != "something went wrong" {
-		t.Errorf("error field: got %q, want %q", payload["error"], "something went wrong")
-	}
-	if payload["detail"] != "underlying cause" {
-		t.Errorf("detail field: got %q, want %q", payload["detail"], "underlying cause")
-	}
-}
-
-func TestPrintError_NilError(t *testing.T) {
-	got := captureStderr(t, func() {
-		output.PrintError("no detail", nil)
-	})
-	var payload map[string]string
-	if err := json.Unmarshal([]byte(strings.TrimSpace(got)), &payload); err != nil {
-		t.Fatalf("stderr is not valid JSON: %v\noutput: %q", err, got)
-	}
-	if payload["error"] != "no detail" {
-		t.Errorf("error field: got %q, want %q", payload["error"], "no detail")
-	}
-	if payload["detail"] != "" {
-		t.Errorf("detail field: got %q, want empty string", payload["detail"])
+	got = captureStderr(t, func() { output.PrintError(output.ErrorInfo{Message: "x", ExitCode: 1}, output.FormatJSON) })
+	if strings.Contains(got, "status") || strings.Contains(got, "code\"") {
+		t.Errorf("empty code/status must be omitted: %s", got)
 	}
 }

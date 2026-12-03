@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"syscall"
@@ -11,13 +12,12 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/Coastal-Programs/inggest-cli/internal/cli/clierr"
 	"github.com/Coastal-Programs/inggest-cli/internal/cli/state"
 	"github.com/Coastal-Programs/inggest-cli/internal/common/config"
 	"github.com/Coastal-Programs/inggest-cli/internal/inngest"
 	"github.com/Coastal-Programs/inggest-cli/pkg/output"
 )
-
-const sourceConfigEnvAlsoSet = "config (env var also set)"
 
 // NewAuthCmd returns the "auth" command group.
 func NewAuthCmd() *cobra.Command {
@@ -44,7 +44,7 @@ func resolveSigningKey(flagValue string) (string, error) {
 	}
 	if key == "" {
 		if !isInteractive() {
-			return "", fmt.Errorf("signing key required: use --signing-key flag or INNGEST_SIGNING_KEY env var")
+			return "", clierr.Usagef("signing key required: use --signing-key flag or INNGEST_SIGNING_KEY env var")
 		}
 		var err error
 		key, err = readSecret("Enter signing key: ")
@@ -54,7 +54,7 @@ func resolveSigningKey(flagValue string) (string, error) {
 	}
 	key = strings.TrimSpace(key)
 	if err := validateSigningKey(key); err != nil {
-		return "", fmt.Errorf("invalid signing key: %w", err)
+		return "", clierr.Usagef("invalid signing key: %w", err)
 	}
 	return key, nil
 }
@@ -67,6 +67,7 @@ func newAuthLoginCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "login",
+		Args:  cobra.NoArgs,
 		Short: "Authenticate with Inngest",
 		Long: `Save your Inngest credentials to the CLI config.
 
@@ -75,7 +76,6 @@ create one under Settings → API keys) or a signing key (--signing-key or
 INNGEST_SIGNING_KEY). An event key is optional and only needed for the Event API.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := state.Config
-			format := output.Format(state.Output)
 
 			if apiKey == "" {
 				apiKey = os.Getenv("INNGEST_API_KEY")
@@ -83,7 +83,7 @@ INNGEST_SIGNING_KEY). An event key is optional and only needed for the Event API
 			apiKey = strings.TrimSpace(apiKey)
 
 			var err error
-			if apiKey == "" {
+			if apiKey == "" || signingKey != "" {
 				signingKey, err = resolveSigningKey(signingKey)
 				if err != nil {
 					return err
@@ -104,8 +104,8 @@ INNGEST_SIGNING_KEY). An event key is optional and only needed for the Event API
 			if signingKey != "" {
 				cfg.SigningKey = signingKey
 			}
-			if eventKey != "" {
-				cfg.EventKey = strings.TrimSpace(eventKey)
+			if eventKey = strings.TrimSpace(eventKey); eventKey != "" {
+				cfg.EventKey = eventKey
 			}
 
 			// Resolve signing key fallback: flag > env
@@ -115,7 +115,7 @@ INNGEST_SIGNING_KEY). An event key is optional and only needed for the Event API
 			if signingKeyFallback != "" {
 				signingKeyFallback = strings.TrimSpace(signingKeyFallback)
 				if err := validateSigningKey(signingKeyFallback); err != nil {
-					return fmt.Errorf("invalid signing key fallback: %w", err)
+					return clierr.Usagef("invalid signing key fallback: %w", err)
 				}
 				cfg.SigningKeyFallback = signingKeyFallback
 			}
@@ -124,7 +124,7 @@ INNGEST_SIGNING_KEY). An event key is optional and only needed for the Event API
 				return fmt.Errorf("saving config: %w", err)
 			}
 
-			return output.Print(loginResult(cfg), format)
+			return output.Print(loginResult(cfg), outFormat())
 		},
 	}
 
@@ -140,10 +140,10 @@ INNGEST_SIGNING_KEY). An event key is optional and only needed for the Event API
 func loginResult(cfg *config.Config) map[string]string {
 	result := map[string]string{"status": "authenticated"}
 	for name, value := range map[string]string{
-		"api_key":              cfg.APIKey,
-		"signing_key":          cfg.SigningKey,
-		"signing_key_fallback": cfg.SigningKeyFallback,
-		"event_key":            cfg.EventKey,
+		"apiKey":             cfg.APIKey,
+		"signingKey":         cfg.SigningKey,
+		"signingKeyFallback": cfg.SigningKeyFallback,
+		"eventKey":           cfg.EventKey,
 	} {
 		if value != "" {
 			result[name] = config.Redact(value)
@@ -156,10 +156,9 @@ func newAuthLogoutCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "logout",
 		Short: "Clear stored credentials",
-		Long:  "Remove signing key and event key from the CLI config.",
+		Long:  "Remove the API key, signing keys and event key from the CLI config.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := state.Config
-			format := output.Format(state.Output)
 
 			cfg.APIKey = ""
 			cfg.SigningKey = ""
@@ -173,87 +172,90 @@ func newAuthLogoutCmd() *cobra.Command {
 			return output.Print(map[string]string{
 				"status":  "logged_out",
 				"message": "Credentials cleared",
-			}, format)
+			}, outFormat())
 		},
 	}
 }
 
-// populateKeyStatus adds key info and source to the result map.
-func populateKeyStatus(result map[string]any, keyName, keyValue, envVarValue, configValue, envVarLabel string) {
-	if keyValue != "" {
-		result[keyName] = config.Redact(keyValue)
-		switch {
-		case envVarValue != "" && configValue != "":
-			result[keyName+"_source"] = sourceConfigEnvAlsoSet
-		case envVarValue != "":
-			result[keyName+"_source"] = "env (" + envVarLabel + ")"
-		default:
-			result[keyName+"_source"] = sourceConfig
-		}
-	} else {
-		result[keyName] = "not configured"
+// keySource names where a credential comes from: the env var wins over config.
+func keySource(envVarValue, configValue, envVarLabel string) string {
+	switch {
+	case envVarValue != "" && configValue != "":
+		return "env (" + envVarLabel + "; overrides config)"
+	case envVarValue != "":
+		return "env (" + envVarLabel + ")"
+	case configValue != "":
+		return sourceConfig
 	}
+	return ""
 }
 
-// validateAPIConnection checks whether the credential is accepted by the API
-// using an authenticated v2 call (a bad key returns 401, never an empty result).
-func validateAPIConnection(ctx context.Context, result map[string]any, credential, signingKeyFallback string) {
-	client := inngest.NewClient(inngest.ClientOptions{
-		SigningKey:         credential,
-		SigningKeyFallback: signingKeyFallback,
-		Env:                state.Env,
-		APIBaseURL:         state.APIBaseURL,
-		DevServerURL:       state.DevServer,
-		DevMode:            state.DevMode,
-		UserAgent:          "inngest-cli/" + state.AppVersion,
-		Timeout:            state.Timeout,
-	})
-
-	if _, err := client.ListEnvironments(ctx); err != nil {
-		result["api_validation"] = "failed"
-		result["api_validation_error"] = err.Error()
-	} else {
-		result["api_validation"] = "ok"
+// populateKeyStatus adds a redacted key and its source to the result map.
+func populateKeyStatus(result map[string]any, keyName, keyValue, envVarLabel, configValue string) {
+	if keyValue == "" {
+		result[keyName] = "not configured"
+		return
 	}
+	result[keyName] = config.Redact(keyValue)
+	result[keyName+"Source"] = keySource(os.Getenv(envVarLabel), configValue, envVarLabel)
+}
+
+// checkCredential validates the credential with GET /v2/account. A 403
+// insufficient_scope means the key is valid but may not read the account.
+func checkCredential(ctx context.Context, client *inngest.Client) (string, error) {
+	_, err := client.GetAccount(ctx)
+	if err == nil {
+		return "credential accepted", nil
+	}
+	if apiErr, ok := inngest.AsAPIError(err); ok && apiErr.StatusCode == http.StatusForbidden && apiErr.Code == "insufficient_scope" {
+		return "credential accepted (it lacks the account scope)", nil
+	}
+	return "", err
 }
 
 func newAuthStatusCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Show authentication status",
-		Long:  "Display current authentication state, environment, and API configuration.",
+		Long: `Display the configured credentials (redacted), environment and API URLs, and
+check the credential against the API. Exits 4 if the API rejects it.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := state.Config
-			format := output.Format(state.Output)
-
-			apiKey := cfg.GetAPIKey()
-			signingKey := cfg.GetSigningKey()
-			signingKeyFallback := cfg.GetSigningKeyFallback()
-			eventKey := cfg.GetEventKey()
 			credential := cfg.GetAPICredential()
 
 			result := map[string]any{
-				"authenticated":  credential != "",
-				"environment":    state.Env,
-				"api_base_url":   state.APIBaseURL,
-				"dev_server_url": state.DevServer,
+				"authenticated": credential != "",
+				"environment":   state.Env,
+				"apiBaseUrl":    state.APIBaseURL,
+				"devServerUrl":  state.DevServer,
+			}
+			populateKeyStatus(result, "apiKey", cfg.GetAPIKey(), "INNGEST_API_KEY", cfg.APIKey)
+			populateKeyStatus(result, "signingKey", cfg.GetSigningKey(), "INNGEST_SIGNING_KEY", cfg.SigningKey)
+			populateKeyStatus(result, "signingKeyFallback", cfg.GetSigningKeyFallback(), "INNGEST_SIGNING_KEY_FALLBACK", cfg.SigningKeyFallback)
+			populateKeyStatus(result, "eventKey", cfg.GetEventKey(), "INNGEST_EVENT_KEY", cfg.EventKey)
+			if state.APIBaseURL != config.DefaultAPIBaseURL {
+				result["customApiUrl"] = true
 			}
 
-			populateKeyStatus(result, "api_key", apiKey, os.Getenv("INNGEST_API_KEY"), cfg.APIKey, "INNGEST_API_KEY")
-			populateKeyStatus(result, "signing_key", signingKey, os.Getenv("INNGEST_SIGNING_KEY"), cfg.SigningKey, "INNGEST_SIGNING_KEY")
-			populateKeyStatus(result, "signing_key_fallback", signingKeyFallback, os.Getenv("INNGEST_SIGNING_KEY_FALLBACK"), cfg.SigningKeyFallback, "INNGEST_SIGNING_KEY_FALLBACK")
-			populateKeyStatus(result, "event_key", eventKey, os.Getenv("INNGEST_EVENT_KEY"), cfg.EventKey, "INNGEST_EVENT_KEY")
-
-			// Custom API URL indicator
-			if cfg.APIBaseURL != "" {
-				result["custom_api_url"] = true
+			var checkErr error
+			if credential != "" && !state.DevMode {
+				detail, err := checkCredential(cmd.Context(), newCloudClient())
+				if err != nil {
+					result["authenticated"] = false
+					result["apiValidation"] = "failed"
+					result["apiValidationError"] = err.Error()
+					checkErr = err
+				} else {
+					result["apiValidation"] = "ok"
+					result["apiValidationDetail"] = detail
+				}
 			}
 
-			if credential != "" {
-				validateAPIConnection(cmd.Context(), result, credential, signingKeyFallback)
+			if err := output.Print(result, outFormat()); err != nil {
+				return err
 			}
-
-			return output.Print(result, format)
+			return checkErr
 		},
 	}
 }

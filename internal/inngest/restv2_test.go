@@ -81,7 +81,7 @@ func TestDecodeV2Envelope(t *testing.T) {
 				if !errors.As(err, &apiErr) {
 					t.Fatalf("error = %v, want *APIError", err)
 				}
-				if *apiErr != *tt.wantErr {
+				if apiErr.StatusCode != tt.wantErr.StatusCode || apiErr.Code != tt.wantErr.Code || apiErr.Message != tt.wantErr.Message {
 					t.Errorf("APIError = %+v, want %+v", *apiErr, *tt.wantErr)
 				}
 				return
@@ -281,6 +281,31 @@ func TestV2Do(t *testing.T) {
 			t.Fatalf("error = %v, want create request error", err)
 		}
 	})
+}
+
+func TestV2Do_NotImplementedHint(t *testing.T) {
+	const upstream = "Run: inngest api --prod get-account-usage"
+	srv := newErrorServer(t, http.StatusNotImplemented,
+		`{"errors":[{"code":"not_implemented","message":"`+upstream+`"}]}`)
+	tests := []struct {
+		name    string
+		client  *Client
+		code    string
+		message string
+	}{
+		{"dev", newDevClient(srv), "not_available_in_dev",
+			"this endpoint (/api/v2/account/usage) is not available in the dev server; run the command against Inngest Cloud (without --dev)"},
+		{"cloud", newCloudClient(srv), "not_implemented", upstream},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := tt.client.v2Get(t.Context(), "account/usage", nil, nil)
+			apiErr, ok := AsAPIError(err)
+			if !ok || apiErr.StatusCode != http.StatusNotImplemented || apiErr.Code != tt.code || apiErr.Message != tt.message {
+				t.Fatalf("err = %v, want 501 (%s): %s", err, tt.code, tt.message)
+			}
+		})
+	}
 }
 
 func TestMillis_UnmarshalJSON(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -27,11 +28,20 @@ type Config struct {
 	APIBaseURL string `json:"api_base_url,omitempty"`
 	// DevServerURL is the dev server URL (default http://localhost:8288)
 	DevServerURL string `json:"dev_server_url,omitempty"`
+	// EventAPIBaseURL overrides the Event API host (default https://inn.gs)
+	EventAPIBaseURL string `json:"event_api_base_url,omitempty"`
 }
 
+// Defaults for the URL settings.
+const (
+	DefaultAPIBaseURL   = "https://api.inngest.com"
+	DefaultDevServerURL = "http://localhost:8288"
+)
+
 var (
-	configPath string
-	once       sync.Once
+	configPath    string
+	configPathErr error
+	once          sync.Once
 
 	// Injected for testing. Default to stdlib functions.
 	userConfigDirFn     = os.UserConfigDir
@@ -43,6 +53,7 @@ var (
 func ResetForTest() {
 	once = sync.Once{}
 	configPath = ""
+	configPathErr = nil
 }
 
 // DefaultConfigPath returns the config file path using cross-platform resolution:
@@ -50,7 +61,7 @@ func ResetForTest() {
 //  2. os.UserConfigDir() → {result}/inngest/cli.json (~/Library/Application Support on macOS, %AppData% on Windows, ~/.config on Linux)
 //  3. Fallback: ~/.config/inngest/cli.json (only if os.UserConfigDir fails)
 //
-// Note: INNGEST_CLI_CONFIG env var override is handled by getConfigPath().
+// Note: the INNGEST_CLI_CONFIG override is handled by Path().
 func DefaultConfigPath() string {
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
 		return filepath.Join(xdg, "inngest", "cli.json")
@@ -62,25 +73,40 @@ func DefaultConfigPath() string {
 	return filepath.Join(home, ".config", "inngest", "cli.json")
 }
 
-func getConfigPath() string {
+// errInvalidConfigEnv explains what INNGEST_CLI_CONFIG must look like.
+var errInvalidConfigEnv = errors.New("INNGEST_CLI_CONFIG must be an absolute path to a .json file with no \"..\" segments")
+
+func getConfigPath() (string, error) {
 	once.Do(func() {
-		if p := os.Getenv("INNGEST_CLI_CONFIG"); p != "" {
-			// Validate: must be an absolute path ending in .json, no traversal
-			clean := filepath.Clean(p)
-			if filepath.IsAbs(clean) && strings.HasSuffix(clean, ".json") && !strings.Contains(clean, "..") {
-				configPath = clean
-				return
-			}
-			// Fall through to default if env var is invalid
-		}
-		configPath = DefaultConfigPath()
+		configPath, configPathErr = resolveConfigPath()
 	})
-	return configPath
+	return configPath, configPathErr
+}
+
+func resolveConfigPath() (string, error) {
+	p := os.Getenv("INNGEST_CLI_CONFIG")
+	if p == "" {
+		return DefaultConfigPath(), nil
+	}
+	clean := filepath.Clean(p)
+	if !filepath.IsAbs(clean) || !strings.HasSuffix(clean, ".json") || slices.Contains(strings.Split(filepath.ToSlash(p), "/"), "..") {
+		return "", fmt.Errorf("%w (got %q)", errInvalidConfigEnv, p)
+	}
+	return clean, nil
+}
+
+// Path returns the config file in use: INNGEST_CLI_CONFIG when set, otherwise
+// DefaultConfigPath. An invalid INNGEST_CLI_CONFIG is an error.
+func Path() (string, error) {
+	return getConfigPath()
 }
 
 // Load reads the config file. Returns empty Config if file doesn't exist.
 func Load() (*Config, error) {
-	path := getConfigPath()
+	path, err := getConfigPath()
+	if err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return &Config{}, nil
@@ -97,7 +123,10 @@ func Load() (*Config, error) {
 
 // Save writes the config to disk with 0600 permissions.
 func (c *Config) Save() error {
-	path := getConfigPath()
+	path, err := getConfigPath()
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("creating config dir: %w", err)
 	}
@@ -163,7 +192,16 @@ func (c *Config) GetAPIBaseURL() string {
 	if c.APIBaseURL != "" {
 		return c.APIBaseURL
 	}
-	return "https://api.inngest.com"
+	return DefaultAPIBaseURL
+}
+
+// GetEventAPIBaseURL returns the Event API host override, preferring
+// INNGEST_EVENT_API_BASE_URL over config. Empty means the default host.
+func (c *Config) GetEventAPIBaseURL() string {
+	if v := os.Getenv("INNGEST_EVENT_API_BASE_URL"); v != "" {
+		return v
+	}
+	return c.EventAPIBaseURL
 }
 
 // GetDevServerURL returns the dev server URL, defaulting to http://localhost:8288.
@@ -171,7 +209,7 @@ func (c *Config) GetDevServerURL() string {
 	if c.DevServerURL != "" {
 		return c.DevServerURL
 	}
-	return "http://localhost:8288"
+	return DefaultDevServerURL
 }
 
 // GetActiveEnv returns the active environment, defaulting to "production".

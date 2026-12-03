@@ -3,18 +3,24 @@ package inngest
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 )
 
 const (
-	testV2App1 = `{"id": "` + testAppID1 + `", "name": "` + testMyApp + `", "externalID": "my-app", "sdkLanguage": "js", "sdkVersion": "3.0.0", "method": "SERVE", "functionCount": 1}`
+	testV2App1 = `{"id": "` + testAppID1 + `", "name": "` + testMyApp + `", "method": "SERVE", "functionCount": 1,
+		"latestSync": {"status": "success", "sdkLanguage": "js", "sdkVersion": "3.0.0", "url": "` + testAppURL + `"}}`
 	testV2App2 = `{"id": "` + testAppID2 + `", "name": "Other App", "method": "CONNECT"}`
 	testV2Fn1  = `{"id": "` + testFnID1 + `", "name": "` + testSendEmail + `", "slug": "` + testSlugSend + `", "isPaused": false,
 		"triggers": [{"type": "EVENT", "value": "` + testEventName + `", "if": "event.data.ok"}],
-		"configuration": {"retries": {"value": 4, "isDefault": true}, "concurrency": [{"scope": "FUNCTION", "limit": {"value": 10}, "key": "event.data.id"}]},
+		"failureHandler": {"slug": "on-fail", "name": "On Fail"},
+		"configuration": {"retries": {"value": 4, "isDefault": true},
+			"concurrency": [{"scope": "FUNCTION", "limit": {"value": 10, "isPlanLimit": true}, "key": "event.data.id"}],
+			"singleton": {"mode": "SKIP", "key": "event.data.user"},
+			"cancellations": [{"event": "user/deleted", "timeout": "1h", "condition": "a == b"}]},
 		"app": {"id": "` + testAppID1 + `"}}`
-	testV2Fn2 = `{"id": "` + testFnID2 + `", "name": "Other Fn", "slug": "other-fn", "app": {"id": "` + testAppID2 + `"}}`
+	testV2Fn2  = `{"id": "` + testFnID2 + `", "name": "Other Fn", "slug": "other-fn", "app": {"id": "` + testAppID2 + `"}}`
+	testV2Sync = `{"id": "sync-1", "appId": "` + testAppID1 + `", "status": "success", "url": "` + testAppURL + `",
+		"sdkLanguage": "go", "createdAt": "` + testTimeQueued + `"}`
 )
 
 // twoPageApps serves apps across two cursor pages.
@@ -41,7 +47,7 @@ func TestListApps_PaginatesAndArchived(t *testing.T) {
 	if len(apps) != 2 || apps[0].ID != testAppID1 || apps[1].ID != testAppID2 {
 		t.Fatalf("apps = %+v", apps)
 	}
-	if apps[0].SDKLanguage != "js" || apps[0].FunctionCount != 1 || apps[0].Method != "SERVE" {
+	if apps[0].LatestSync == nil || apps[0].LatestSync.SDKLanguage != "js" || apps[0].FunctionCount != 1 || apps[0].Method != "SERVE" {
 		t.Errorf("app fields = %+v", apps[0])
 	}
 	if counter.count() != 2 {
@@ -61,103 +67,119 @@ func TestListApps_PaginatesAndArchived(t *testing.T) {
 }
 
 func TestListApps_Dev(t *testing.T) {
-	srv, _ := newDevGQLServer(t, map[string]string{"DevApps": `{"data":{"apps":[` + testV2App1 + `]}}`})
+	srv := newDevServer(t, map[string]v2Route{
+		"GET /api/v2/apps": staticRoute(`{"data": [` + testV2App1 + `], "page": {"hasMore": false}}`),
+	})
 	apps, err := newDevClient(srv).ListApps(context.Background(), false)
 	if err != nil || len(apps) != 1 || apps[0].Name != testMyApp {
 		t.Fatalf("ListApps(dev) = (%+v, %v)", apps, err)
 	}
-	nilSrv, _ := newDevGQLServer(t, map[string]string{"DevApps": `{"data":{"apps":null}}`})
-	apps, err = newDevClient(nilSrv).ListApps(context.Background(), false)
-	if err != nil || apps == nil || len(apps) != 0 {
-		t.Errorf("null apps = (%v, %v), want empty slice", apps, err)
+}
+
+func TestListApps_Error(t *testing.T) {
+	srv := newErrorServer(t, http.StatusUnauthorized, testUnauthorized)
+	if _, err := newCloudClient(srv).ListApps(context.Background(), false); !IsAuthError(err) {
+		t.Fatalf("want auth error, got %v", err)
 	}
 }
 
-func TestGetApp_And_SyncApp(t *testing.T) {
+func TestListApps_MaxPagesGuard(t *testing.T) {
+	srv, counter := newV2Server(t, map[string]v2Route{"GET " + testPathV2Apps: alwaysMoreRoute(testV2App1)})
+	apps, err := newCloudClient(srv).ListApps(context.Background(), false)
+	if err != nil || len(apps) != maxListPages || counter.count() != maxListPages {
+		t.Fatalf("got %d apps over %d requests (err %v), want %d", len(apps), counter.count(), err, maxListPages)
+	}
+}
+
+func TestGetApp(t *testing.T) {
 	srv, _ := newV2Server(t, map[string]v2Route{
 		"GET /v2/apps/" + testAppID1: staticRoute(`{"data": ` + testV2App1 + `}`),
-		"POST /v2/apps/" + testAppID1 + "/syncs": func(t *testing.T, r *http.Request) string {
-			if body := decodeJSONBody(t, r); body["url"] != testAppURL {
-				t.Errorf("sync body = %v", body)
-			}
-			return `{"data": {"id": "sync-1", "appId": "` + testAppID1 + `", "status": "PENDING"}}`
-		},
 	})
-	client := newCloudClient(srv)
-
-	app, err := client.GetApp(context.Background(), testAppID1)
+	app, err := newCloudClient(srv).GetApp(context.Background(), testAppID1)
 	if err != nil || app.Name != testMyApp {
 		t.Fatalf("GetApp = (%+v, %v)", app, err)
 	}
-	sync, err := client.SyncApp(context.Background(), testAppID1, testAppURL)
-	if err != nil || sync.ID != "sync-1" || sync.Status != "PENDING" {
-		t.Fatalf("SyncApp = (%+v, %v)", sync, err)
+
+	missing := newErrorServer(t, http.StatusNotFound, testNotFoundResp)
+	if _, err := newCloudClient(missing).GetApp(context.Background(), "nope"); !IsNotFound(err) {
+		t.Fatalf("want 404, got %v", err)
 	}
 }
 
-func TestGetApp_Error(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusNotFound, testNotFoundResp)
-	}))
-	defer srv.Close()
-	if _, err := newCloudClient(srv).GetApp(context.Background(), "nope"); !IsNotFound(err) {
-		t.Fatalf("want not found, got %v", err)
-	}
-}
-
-// TestListApps_MaxPagesGuard proves the cursor loop cannot run forever: the
-// server always claims another page follows, so only the maxListPages guard
-// can end it.
-func TestListApps_MaxPagesGuard(t *testing.T) {
-	srv, counter := newV2Server(t, map[string]v2Route{
-		"GET /v2/apps": alwaysMoreRoute(testV2App1),
+func TestSyncApp(t *testing.T) {
+	srv, _ := newV2Server(t, map[string]v2Route{
+		"POST /v2/apps/" + testAppID1 + "/syncs": func(t *testing.T, r *http.Request) string {
+			if body := decodeJSONBody(t, r); body["url"] != testAppURL || len(body) != 1 {
+				t.Errorf("body = %v", body)
+			}
+			return `{"data": {"id": "sync-1", "appId": "` + testAppID1 + `", "status": "success"}}`
+		},
 	})
-
-	apps, err := newCloudClient(srv).ListApps(context.Background(), false)
-	if err != nil {
-		t.Fatalf("ListApps returned error: %v", err)
-	}
-
-	if got := counter.count(); got != maxListPages {
-		t.Errorf("request count = %d, want the maxListPages cap of %d", got, maxListPages)
-	}
-	if len(apps) != maxListPages {
-		t.Errorf("collected %d apps, want %d (one per page)", len(apps), maxListPages)
+	result, err := newCloudClient(srv).SyncApp(context.Background(), testAppID1, testAppURL)
+	if err != nil || result.Status != "success" || result.ID != "sync-1" {
+		t.Fatalf("SyncApp = (%+v, %v)", result, err)
 	}
 }
 
-// TestListApps_TransportError covers the error branch when the API is
-// unreachable (connection refused).
-func TestListApps_TransportError(t *testing.T) {
-	srv := newClosedServer(t)
-
-	_, err := newCloudClient(srv).ListApps(context.Background(), false)
-	requireErrContains(t, err, "list apps")
-}
-
-// TestListApps_RejectedCredential proves a rejected key surfaces as an auth
-// error carrying the server's message, rather than an empty list. Returning
-// no error here would make a bad credential look like an empty account.
-func TestListApps_RejectedCredential(t *testing.T) {
-	srv := newErrorServer(t, http.StatusUnauthorized, testUnauthorized)
-
-	apps, err := newCloudClient(srv).ListApps(context.Background(), false)
+func TestSyncApp_FailedSyncReturnsResult(t *testing.T) {
+	body := `{"data": {"id": "sync-2", "appId": "` + testAppID1 + `", "status": "error", "error": {"code": "unreachable", "message": "could not reach app"}},
+		"errors": [{"code": "app_sync_failed", "message": "sync failed"}]}`
+	srv := newErrorServer(t, http.StatusUnprocessableEntity, body)
+	result, err := newCloudClient(srv).SyncApp(context.Background(), testAppID1, testAppURL)
 	if err == nil {
-		t.Fatal("expected an error for a rejected credential")
+		t.Fatal("expected an error for a failed sync")
 	}
-	if apps != nil {
-		t.Errorf("apps = %v, want nil on error", apps)
+	if result == nil || result.Status != "error" || result.Error == nil || result.Error.Code != "unreachable" {
+		t.Fatalf("result = %+v", result)
 	}
-	if !IsAuthError(err) {
-		t.Errorf("IsAuthError(%v) = false, want true", err)
+
+	plain := newErrorServer(t, http.StatusBadRequest, `{"errors": [{"code": "invalid_request", "message": "bad url"}]}`)
+	result, err = newCloudClient(plain).SyncApp(context.Background(), testAppID1, "nope")
+	if err == nil || result != nil {
+		t.Fatalf("SyncApp = (%+v, %v), want error without result", result, err)
 	}
-	requireErrContains(t, err, testMsgInvalidKey)
+
+	badData := newErrorServer(t, http.StatusUnprocessableEntity, `{"data": "not an object", "errors": [{"code": "x", "message": "y"}]}`)
+	if result, err = newCloudClient(badData).SyncApp(context.Background(), testAppID1, testAppURL); err == nil || result != nil {
+		t.Fatalf("SyncApp = (%+v, %v), want error without result", result, err)
+	}
 }
 
-// TestSyncApp_Error covers the failed-sync branch.
-func TestSyncApp_Error(t *testing.T) {
-	srv := newErrorServer(t, http.StatusInternalServerError, testServerErrorResp)
+func TestListAppSyncs(t *testing.T) {
+	srv, _ := newV2Server(t, map[string]v2Route{
+		"GET /v2/apps/" + testAppID1 + "/syncs": func(t *testing.T, r *http.Request) string {
+			requireQuery(t, r, map[string][]string{"limit": {"5"}, "cursor": {"c0"}})
+			return `{"data": [` + testV2Sync + `], "page": {"cursor": "sync-1", "hasMore": true}}`
+		},
+	})
+	syncs, page, err := newCloudClient(srv).ListAppSyncs(context.Background(), testAppID1, ListOptions{Limit: 5, Cursor: "c0"})
+	if err != nil || len(syncs) != 1 || syncs[0].SDKLanguage != "go" || !page.HasMore || page.Cursor != "sync-1" {
+		t.Fatalf("ListAppSyncs = (%+v, %+v, %v)", syncs, page, err)
+	}
 
-	_, err := newCloudClient(srv).SyncApp(context.Background(), testAppID1, "https://example.com/api/inngest")
-	requireErrContains(t, err, "sync app "+testAppID1)
+	empty := newErrorServer(t, http.StatusOK, `{"data": null}`)
+	syncs, page, err = newCloudClient(empty).ListAppSyncs(context.Background(), testAppID1, ListOptions{})
+	if err != nil || syncs == nil || len(syncs) != 0 || page.HasMore {
+		t.Fatalf("empty ListAppSyncs = (%v, %+v, %v)", syncs, page, err)
+	}
+
+	failing := newErrorServer(t, http.StatusNotFound, testNotFoundResp)
+	if _, _, err := newCloudClient(failing).ListAppSyncs(context.Background(), testAppID1, ListOptions{}); !IsNotFound(err) {
+		t.Fatalf("want 404, got %v", err)
+	}
+}
+
+func TestGetAppSync(t *testing.T) {
+	srv, _ := newV2Server(t, map[string]v2Route{
+		"GET /v2/apps/" + testAppID1 + "/syncs/sync-1": staticRoute(`{"data": ` + testV2Sync + `}`),
+	})
+	sync, err := newCloudClient(srv).GetAppSync(context.Background(), testAppID1, "sync-1")
+	if err != nil || sync.ID != "sync-1" || sync.CreatedAt == nil {
+		t.Fatalf("GetAppSync = (%+v, %v)", sync, err)
+	}
+
+	failing := newErrorServer(t, http.StatusNotFound, testNotFoundResp)
+	if _, err := newCloudClient(failing).GetAppSync(context.Background(), testAppID1, "x"); !IsNotFound(err) {
+		t.Fatalf("want 404, got %v", err)
+	}
 }

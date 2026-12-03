@@ -5,6 +5,9 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "d
 
 LDFLAGS := -ldflags "-s -w -X main.version=$(VERSION)"
 
+# Keep in sync with .github/workflows/test.yml
+GOLANGCI_LINT_VERSION := v2.15.0
+
 .PHONY: build install clean tidy notices run test lint fmt fmt-check fix vet check hooks help release
 
 ## help: Show available make targets
@@ -58,17 +61,15 @@ fmt-check:
 ## fix: Auto-fix formatting and lint issues (mutating)
 fix:
 	gofmt -w .
-	@which golangci-lint > /dev/null 2>&1 || go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.3
-	golangci-lint run --fix ./...
+	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run --fix ./...
 
 ## vet: Run go vet
 vet:
 	go vet ./...
 
-## lint: Run golangci-lint (installs if missing)
+## lint: Run golangci-lint at the pinned version (via go run)
 lint:
-	@which golangci-lint > /dev/null 2>&1 || go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.3
-	golangci-lint run ./...
+	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run ./...
 
 ## check: Run fmt-check, vet, and lint (non-mutating pre-commit gate)
 check: fmt-check vet lint

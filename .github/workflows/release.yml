@@ -12,19 +12,24 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
+
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test -race ./...
 
       - name: Extract release notes from CHANGELOG.md
         id: changelog
@@ -65,17 +70,19 @@ jobs:
       - name: Verify version injection
         run: |
           VERSION="${{ github.ref_name }}"
-          BINARY="dist/inngest-${VERSION}-linux-amd64"
           ARCHIVE="dist/inngest-cli-${VERSION}-linux-amd64.tar.gz"
-          tar -xzf "${ARCHIVE}" -C dist
+          # Extract into a temp dir so LICENSE and notices are not uploaded loose from dist/.
+          VERIFY_DIR="$(mktemp -d)"
+          tar -xzf "${ARCHIVE}" -C "${VERIFY_DIR}"
+          BINARY="${VERIFY_DIR}/inngest-${VERSION}-linux-amd64"
           REPORTED=$("${BINARY}" version -o json | node -e \
             "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).version))")
           echo "Built binary reports version: ${REPORTED}"
+          rm -rf "${VERIFY_DIR}"
           if [ "${REPORTED}" != "${VERSION}" ]; then
             echo "Error: version injection failed — binary reports '${REPORTED}', expected '${VERSION}'" >&2
             exit 1
           fi
-          rm "${BINARY}"
 
       # npm access — IMPORTANT: `--access restricted` (used below and set as `publishConfig.access`
       # in all six package.json files) publishes the scoped @coastal-programs/* packages as

@@ -2,96 +2,127 @@ package inngest
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
-func TestGetREST_NilResult(t *testing.T) {
+func TestV1Do_DecodesDataEnvelope(t *testing.T) {
+	wantAuth := "Bearer " + bearerToken(testSigningKey)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"data": "some value"}`))
+		requireRequest(t, r, http.MethodPost, "/v1/things", wantAuth)
+		requireQuery(t, r, map[string][]string{"q": {"1"}})
+		if r.Header.Get("Content-Type") != testApplicationJSON {
+			t.Errorf("Content-Type = %q", r.Header.Get("Content-Type"))
+		}
+		if body := decodeJSONBody(t, r); body["a"] != "b" {
+			t.Errorf("body = %v", body)
+		}
+		writeJSON(w, http.StatusOK, `{"data": {"ok": true}, "metadata": {}}`)
 	}))
 	defer srv.Close()
 
-	client := NewClient(ClientOptions{
-		APIBaseURL: srv.URL,
-		SigningKey: "test-key",
-	})
-
-	// Passing nil result should succeed without error — the body is read but not unmarshaled.
-	err := client.GetREST(context.Background(), "test/path", nil)
-	if err != nil {
-		t.Fatalf("expected no error with nil result, got: %v", err)
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	err := signingKeyClient(srv).v1Do(context.Background(), http.MethodPost, "things", map[string][]string{"q": {"1"}}, map[string]string{"a": "b"}, &out)
+	if err != nil || !out.OK {
+		t.Fatalf("v1Do = (%+v, %v)", out, err)
 	}
 }
 
-func TestGetREST_UnmarshalError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{not valid json`))
-	}))
-	defer srv.Close()
-
-	client := NewClient(ClientOptions{
-		APIBaseURL: srv.URL,
-		SigningKey: "test-key",
-	})
-
-	var result map[string]any
-	err := client.GetREST(context.Background(), "test/path", &result)
-	if err == nil {
-		t.Fatal("expected error for invalid JSON body, got nil")
+func TestV1Do_NilOutAndNullData(t *testing.T) {
+	srv := newErrorServer(t, http.StatusOK, `{"data": null}`)
+	c := signingKeyClient(srv)
+	if err := c.v1Do(context.Background(), http.MethodDelete, "x", nil, nil, nil); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(err.Error(), "unmarshal") {
-		t.Errorf("expected error to contain 'unmarshal', got: %v", err)
-	}
-}
-
-func TestGetREST_ReadBodyError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"data": "some value"}`))
-	}))
-	defer srv.Close()
-
-	client := NewClient(ClientOptions{
-		APIBaseURL: srv.URL,
-		SigningKey: "test-key",
-	})
-	client.httpClient.Transport = &errBodyTransport{wrapped: srv.Client().Transport}
-
-	var result map[string]any
-	err := client.GetREST(context.Background(), "test/path", &result)
-	if err == nil {
-		t.Fatal("expected error when response body read fails, got nil")
-	}
-	if !strings.Contains(err.Error(), "read GET response") {
-		t.Errorf("expected error to contain 'read GET response', got: %v", err)
-	}
-}
-
-func TestGetREST_NewRequestError(t *testing.T) {
-	client := NewClient(ClientOptions{APIBaseURL: "http://invalid\x00host"})
-	err := client.GetREST(context.Background(), "test", nil)
-	if err == nil {
-		t.Fatal("expected error for invalid URL")
-	}
-	if !strings.Contains(err.Error(), "create GET request") {
-		t.Errorf("expected 'create GET request' error, got: %v", err)
-	}
-}
-
-// TestGetREST_TransportError covers the branch where the v1 REST endpoint is
-// unreachable.
-func TestGetREST_TransportError(t *testing.T) {
-	srv := newClosedServer(t)
-
 	var out map[string]any
-	err := newCloudClient(srv).GetREST(context.Background(), "/v1/events", &out)
-	requireErrContains(t, err, "GET /v1/events")
+	if err := c.v1Do(context.Background(), http.MethodGet, "x", nil, nil, &out); err != nil || out != nil {
+		t.Fatalf("null data = (%v, %v)", out, err)
+	}
+}
+
+func TestV1Do_Errors(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"v1 error body", http.StatusNotFound, `{"error": "No signal found", "status": 404}`, "No signal found"},
+		{"non-JSON error", http.StatusBadGateway, `<html>bad gateway</html>`, "bad gateway"},
+		{"invalid envelope", http.StatusOK, `{not json`, "decode"},
+		{"invalid data", http.StatusOK, `{"data": "string"}`, "decode"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newErrorServer(t, tt.status, tt.body)
+			var out map[string]any
+			err := signingKeyClient(srv).v1Do(context.Background(), http.MethodGet, "x", nil, nil, &out)
+			requireErrContains(t, err, tt.want)
+		})
+	}
+
+	srv := newErrorServer(t, http.StatusNotFound, `{"code":"signal_not_found","error":"No signal found","data":{"signal":"x"},"status":404}`)
+	err := signingKeyClient(srv).v1Do(context.Background(), http.MethodGet, "x", nil, nil, nil)
+	apiErr, ok := AsAPIError(err)
+	if !ok || apiErr.StatusCode != http.StatusNotFound || apiErr.Code != "signal_not_found" ||
+		apiErr.Message != "No signal found" || string(apiErr.Data) != `{"signal":"x"}` {
+		t.Fatalf("err = %#v, want APIError 404 with signal_not_found and signal data", apiErr)
+	}
+}
+
+func TestV1Do_RequiresSigningKey(t *testing.T) {
+	srv := newUnusedServer(t)
+	err := newCloudClient(srv).v1Do(context.Background(), http.MethodGet, "x", nil, nil, nil)
+	if !errors.Is(err, ErrV1NeedsSigningKey) {
+		t.Fatalf("API key on v1: err = %v", err)
+	}
+
+	// An explicit v1 signing key wins over an API key credential.
+	ok := newErrorServer(t, http.StatusOK, `{"data": {}}`)
+	c := NewClient(ClientOptions{APIBaseURL: ok.URL, SigningKey: testAPIKey, V1SigningKey: testSigningKey})
+	if err := c.v1Do(context.Background(), http.MethodGet, "x", nil, nil, nil); err != nil {
+		t.Fatalf("v1 signing key: %v", err)
+	}
+}
+
+func TestV1Do_DevModeNeedsNoKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requireRequest(t, r, http.MethodGet, "/v1/cancellations", "")
+		writeJSON(w, http.StatusOK, `{"data": []}`)
+	}))
+	defer srv.Close()
+	if err := newDevClient(srv).v1Do(context.Background(), http.MethodGet, "cancellations", nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestV1Do_RequestFailures(t *testing.T) {
+	c := NewClient(ClientOptions{APIBaseURL: testInvalidURL, SigningKey: testSigningKey})
+	requireErrContains(t, c.v1Do(context.Background(), http.MethodGet, "x", nil, nil, nil), "create GET")
+	requireErrContains(t, c.v1Do(context.Background(), http.MethodPost, "x", nil, make(chan int), nil), "encode POST")
+
+	closed := newClosedServer(t)
+	requireErrContains(t, signingKeyClient(closed).v1Do(context.Background(), http.MethodPost, "x", nil, nil, nil), "POST x")
+
+	srv := newErrorServer(t, http.StatusOK, `{}`)
+	rc := signingKeyClient(srv)
+	rc.httpClient.Transport = &errBodyTransport{wrapped: http.DefaultTransport}
+	requireErrContains(t, rc.v1Do(context.Background(), http.MethodGet, "x", nil, nil, nil), "read GET")
+}
+
+func TestIsSigningKey(t *testing.T) {
+	for _, k := range []string{testSigningKey, "signkey-prod-zz", "abcd"} {
+		if !IsSigningKey(k) {
+			t.Errorf("%q should be a signing key", k)
+		}
+	}
+	for _, k := range []string{"", "abc", testAPIKey, "zz"} {
+		if IsSigningKey(k) {
+			t.Errorf("%q should not be a signing key", k)
+		}
+	}
 }

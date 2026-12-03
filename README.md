@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://go.dev/">
-    <img src="https://img.shields.io/badge/go-%3E%3D1.26-00ADD8.svg" alt="Go Version">
+    <img src="https://img.shields.io/badge/go-%3E%3D1.27-00ADD8.svg" alt="Go Version">
   </a>
   <a href="https://github.com/Coastal-Programs/inggest-cli/blob/main/LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License">
@@ -30,12 +30,12 @@ A command-line interface for monitoring, debugging, and managing [Inngest](https
 
 **Key Features:**
 - **Single binary**: zero runtime dependencies, instant startup
-- **AI-first design**: JSON output by default, structured errors, clean exit codes
-- **Non-interactive**: perfect for scripts and automation
+- **AI-first design**: JSON by default, one list envelope, structured errors, distinct exit codes, `--fields` projection and a machine-readable command tree (`inngest commands`)
+- **Non-interactive**: never reads stdin unless asked (`--data-file -`); destructive commands need `--yes` when there is no terminal
 - **Flexible output**: JSON, text, or table formats
-- **Cloud + local**: works with both Inngest Cloud and the local dev server
-- **Real-time monitoring**: watch runs, compute metrics, check health
-- **Near-zero supply chain risk**: 2 Go dependencies (cobra, pflag)
+- **Cloud + local**: works with Inngest Cloud and the local dev server (v1.50.0+)
+- **Debugging**: run traces, waits, reruns from a step, bulk replays and cancellations, Insights SQL, sessions and experiments
+- **Near-zero supply chain risk**: 2 direct Go dependencies (cobra, `golang.org/x/term`)
 
 ## Quick Start
 
@@ -46,9 +46,14 @@ A command-line interface for monitoring, debugging, and managing [Inngest](https
 go install github.com/Coastal-Programs/inggest-cli/cmd/inngest@latest
 ```
 
-Requires Go 1.26+.
+Requires Go 1.27+.
 
-**Option 2: Build from source**
+**Option 2: npm** (members of the `@coastal-programs` npm org; Node.js 22+)
+```bash
+npm install -g @coastal-programs/inggest
+```
+
+**Option 3: Build from source**
 ```bash
 git clone https://github.com/Coastal-Programs/inggest-cli.git
 cd inggest-cli
@@ -56,192 +61,241 @@ make build      # → ./build/inngest
 make install    # → $GOPATH/bin/inngest
 ```
 
+The binary is called `inngest`, the same name as Inngest's official CLI. If both
+are installed, the one earlier on your `PATH` wins.
+
 ### Setup
 
 ```bash
-# Authenticate with your signing key
-inngest auth login
+# Authenticate with an API key (recommended) or a signing key
+inngest auth login --api-key <key>
 
-# Check auth status
+# Check the credential against the API (exits 4 if it is rejected)
 inngest auth status
 
-# List your functions
+# List your functions and recent runs
 inngest functions list
-
-# See recent runs
 inngest runs list --since 1h
 ```
 
+## Output contract
+
+- **Lists** print `{"data": [...], "page": {"cursor": "…", "hasMore": true}}`. Pass
+  `page.cursor` back with `--after` for the next page; `--all` follows every page
+  where supported.
+- **Single objects** print bare. All keys are camelCase (`functionId`, `appId`,
+  `eventIds`, `runId`).
+- **Errors** go to stderr as one line of JSON,
+  `{"error": {"message": "…", "code": "not_found", "status": 404, "exitCode": 5}}`,
+  or `Error: …` with `-o text`/`-o table`.
+- **`--fields id,status`** keeps only those keys in each item (all formats).
+- **`-o text`** prints `key: value` lines; **`-o table`** prints columns. Nested
+  values are shown as compact JSON. An unknown `-o` value is a usage error.
+- **`runs watch`** prints one JSON object per line (NDJSON) in JSON mode.
+
+```bash
+inngest runs list --status FAILED | jq -r '.data[].id'
+inngest runs list --fields id,status,functionId -o table
+```
+
+## Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success |
+| `1` | Error |
+| `2` | Interrupted (Ctrl+C / SIGTERM) |
+| `3` | Usage error: bad flags, arguments or input |
+| `4` | Required credential missing or rejected by the API (401/403) |
+| `5` | Not found (404) |
+| `6` | Conflict (409), e.g. the run already ended or was already cancelled |
+| `7` | Rate limited after retries (429) |
+| `8` | Network failure or timeout (including `--wait-timeout`) |
+| `9` | Check failed: `health`/`dev status` failed, or a waited-on run ended in a status other than `COMPLETED` |
+
+A rejected credential never produces an empty result with exit 0.
+
 ## Commands
+
+Run `inngest commands` for the full command and flag tree as JSON.
 
 ### Authentication
 
 ```bash
-# Log in with an API key (recommended for CLI/CI/agents; Settings → API keys)
-inngest auth login --api-key <key>
-
-# ...or a signing key (interactive prompt or --signing-key flag)
-inngest auth login
-
-# Check current auth status (validates the credential against the API)
-inngest auth status
-
-# Clear stored credentials
+inngest auth login --api-key <key>      # API key (Settings → API keys)
+inngest auth login                      # signing key: prompt or --signing-key
+inngest auth status                     # validates against GET /v2/account
 inngest auth logout
 ```
 
-Credential precedence: `INNGEST_API_KEY` > `INNGEST_SIGNING_KEY` > config `api_key` > config `signing_key`.
+Credential precedence for the API: `INNGEST_API_KEY` > `INNGEST_SIGNING_KEY` >
+config `api_key` > config `signing_key`. API keys work with the v2 API only; the
+v1 commands (`runs jobs`, `cancellations`, `signals`) need a signing key.
 
 ### Functions
 
 | Command | Description |
 |---------|-------------|
-| `inngest functions list` | List all functions with triggers and config |
-| `inngest functions get <slug-or-id>` | Get detailed function info |
-| `inngest functions config <slug-or-id>` | Show function configuration (concurrency, throttle, retry, etc.) |
-| `inngest functions invoke <slug-or-id>` | Invoke a function directly and get the run ID |
+| `inngest functions list [--app <app>]` | List functions with triggers and status |
+| `inngest functions get <fn> [--app <app>]` | Function details; `--app` reads it directly (an app-prefixed slug is accepted) |
+| `inngest functions config <fn> [--app <app>]` | Flow control, singleton, cancellation triggers, failure handler |
+| `inngest functions invoke <fn> [--data|--data-file] [--idempotency-key] [--wait]` | Invoke and print the run ID; a reused key returns the earlier run with `"duplicate": true` |
+| `inngest functions pause <fn>... --app <app>` | Pause one function, or several with per-function results |
+| `inngest functions resume <fn>... --app <app>` | Resume functions |
+| `inngest functions replay <fn> --app <app> --since <t> [--until --status --name]` | Bulk-replay runs from a time range |
+| `inngest functions cancel-runs <fn> --app <app> --since <t> [--until --if --name]` | Bulk-cancel runs from a time range |
+
+Function and app IDs are the SDK IDs. Pause, resume, replay and cancel-runs ask
+for confirmation on a terminal, need `--yes` in scripts and support `--dry-run`.
 
 ```bash
-# Filter by app name or ID
-inngest functions list --app my-app
-
-# Table view
-inngest functions list --output table
-
-# Full config details
-inngest functions config my-app-process-order
-
-# Invoke with data and wait for the result
-inngest functions invoke my-app-process-order --data '{"orderId": "abc"}' --wait
+inngest functions invoke process-order --app shop --data '{"orderId": "abc"}' --wait
+inngest functions replay process-order --app shop --since 2h --status FAILED --dry-run
+inngest functions pause process-order send-email --app shop --yes
 ```
 
 ### Runs
 
 | Command | Description |
 |---------|-------------|
-| `inngest runs list` | List function runs (server-side filters, cursor pagination) |
-| `inngest runs get <run-id>` | Get run details, output and trace |
-| `inngest runs trace <run-id>` | Show the step-by-step trace tree |
-| `inngest runs cancel <run-id>` | Cancel a running function |
-| `inngest runs replay <run-id>` | Replay a function run |
-| `inngest runs watch` | Watch for new runs in real-time |
+| `inngest runs list` | List runs: `--status`, `--app`, `--function` (needs `--app`), `--since/--until`, `--query` (CEL), `--deferred`, `--order`, `--time-field`, `--output-data`, `--after`, `--all` |
+| `inngest runs get <run-id> [--wait] [--wait-timeout 10m]` | Run details, output and trace |
+| `inngest runs wait <run-id>...` | Block until runs finish (exit 9 if any did not complete) |
+| `inngest runs trace <run-id>` | Step-by-step trace with step input/output |
+| `inngest runs cancel <run-id> [--yes] [--dry-run]` | Cancel a run (exit 6 if it already ended) |
+| `inngest runs replay <run-id> [--from-step <id> [--input '[...]']] [--yes] [--dry-run]` | Rerun, optionally from a step with new input |
+| `inngest runs watch [--app --function --status --interval]` | Stream new runs and status changes |
+| `inngest runs jobs <run-id>` | Queue items scheduled for a run (v1) |
+| `inngest runs score <run-id> --name <n> --value <v>` | Record a score (or `--file` with up to 100) |
+
+`runs cancel` and `runs replay` prompt on a terminal, need `--yes` in scripts,
+and support `--dry-run` without calling the API.
+
+Statuses: `QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`, `SKIPPED`, `PAUSED`.
 
 ```bash
-# Filter by status, function, app and time range (max 100 per page)
 inngest runs list --status FAILED,CANCELLED --since 1h --limit 50
-inngest runs list --function <fn-id> --app <app-id> --since 2024-01-01T00:00:00Z --until 12h
-
-# Next page: pass page.cursor from the previous response
-inngest runs list --after <cursor>
-
-# Get run details, or block until it finishes
-inngest runs get 01HXYZ... --output text
-inngest runs get 01HXYZ... --wait
-
-# Watch runs live
-inngest runs watch --function <fn-id> --interval 5s
+inngest runs list --app shop --function process-order --query 'event.data.orderId == "abc"'
+inngest runs replay 01HXYZ... --from-step charge-card --input '[{"amount": 100}]' --dry-run
+inngest runs get 01HXYZ... --wait || echo "run did not complete"
 ```
 
 ### Events
 
 | Command | Description |
 |---------|-------------|
-| `inngest events send <event-name>` | Send an event (Event API with an event key, otherwise REST API) |
-| `inngest events get <event-id>` | Get event details and triggered runs |
-| `inngest events list` | List recent events |
-| `inngest events types` | List event types seen in the environment (`--schema` for inferred data shapes) |
+| `inngest events send <name> [--data|--data-file] [--id --ts --event-version]` | Send an event (Event API with an event key, otherwise the REST API) |
+| `inngest events send-batch --file <path|->` | Send up to 5 000 events in one request (needs an event key) |
+| `inngest events get <event-id>` | Event payload and the runs it triggered |
+| `inngest events list` | Events, newest first: `--name` (up to 20), `--since/--until` (default last hour), `--payload`, `--limit`, `--after`, `--all` |
+| `inngest events types [--schema]` | Event names seen in the environment |
+
+Event data must be a JSON object. Stdin is only read with `--data-file -`.
 
 ```bash
-# Send an event with data
-inngest events send test/user.signup --data '{"userId": "123"}'
-
-# Pipe data from stdin, or read a file
-echo '{"userId": "456"}' | inngest events send test/user.signup
-inngest events send test/user.signup --data-file payload.json
-
-# List recent events of a specific type; paginate with --after <internal_id>
-inngest events list --name user.signup --since 1h
+inngest events send app/user.signup --data '{"userId": "123"}'
+echo '{"userId": "456"}' | inngest events send app/user.signup --data-file -
+inngest events list --name app/user.signup --since 24h --payload --limit 5
 ```
 
-### Environments
+### Bulk cancellations and signals
 
 | Command | Description |
 |---------|-------------|
-| `inngest env list` | List all environments of the account |
-| `inngest env use <name>` | Set the active environment |
-| `inngest env get <name-or-id>` | Get detailed environment info |
+| `inngest cancellations list` | List bulk cancellations (v1) |
+| `inngest cancellations delete <id>` | Delete one (prompts for confirmation; supports `--yes` and `--dry-run`) |
+| `inngest signals send <signal> [--data]` | Resume the run waiting on `step.waitForSignal` (exit 5 if none) |
 
-### Apps
-
-| Command | Description |
-|---------|-------------|
-| `inngest apps list` | List apps (SDK deployments); `--archived` for archived ones |
-| `inngest apps get <app-id>` | Get app details including its latest sync |
-| `inngest apps sync <app-id> --url <serve-url>` | Re-sync an app's functions from its serve endpoint |
-
-### Raw API access
-
-`inngest api` calls any endpoint of the [Inngest REST API](https://api-docs.inngest.com) with your credentials — the escape hatch for anything not wrapped above:
-
-```bash
-inngest api /v2/runs?limit=5
-inngest api /v2/runs/<run-id>/cancel -X POST
-inngest api /v2/insights/query -X POST --body-file query.json
-```
-
-### Dev Server
+### Apps and environments
 
 | Command | Description |
 |---------|-------------|
-| `inngest dev status` | Check if the local dev server is running |
-| `inngest dev functions` | List functions registered with the dev server |
-| `inngest dev runs` | List recent function runs from the dev server |
-| `inngest dev send <event-name>` | Send an event to the dev server |
-| `inngest dev invoke <function-slug>` | Invoke a function on the dev server |
-| `inngest dev events` | List recent events from the dev server |
+| `inngest apps list [--archived]` | Apps (SDK info comes from each app's latest sync) |
+| `inngest apps get <app-id>` | App details |
+| `inngest apps sync <app-id> --url <serve-url>` | Re-sync an app; a failed sync prints the result and exits 1 |
+| `inngest apps syncs <app-id> [sync-id]` | Sync history, or one sync |
+| `inngest env list` / `env get <name-or-id>` | Environments |
+| `inngest env use <name>` | Set the active environment locally. With Cloud credentials and without `--dev`, exit 5 without saving if the list succeeds but has no match; warn on stderr and save if the list is unavailable. |
+| `inngest env create <name> [--id]` | Create an environment |
+| `inngest env archive <name-or-id> [--yes] [--dry-run]` | Archive an environment; prompts for confirmation |
+| `inngest env unarchive <name-or-id> [--yes] [--dry-run]` | Restore an environment without prompting; `--yes` is accepted but not required |
 
-```bash
-# Check dev server status
-inngest dev status
+### Account, keys and webhooks
 
-# Send a test event locally
-inngest dev send test/user.signup --data '{"userId": "123"}'
+| Command | Description |
+|---------|-------------|
+| `inngest account get` / `account usage` | Account and billing-period usage |
+| `inngest keys list [--type event|signing] [--reveal]` | Event and signing keys (masked unless `--reveal`) |
+| `inngest webhooks list` | Webhooks |
+| `inngest webhooks create --name <n> --transform-file <f> [--response-file --events --filter allow|deny]` | Create a webhook |
+| `inngest webhooks update <id> [--name] [--transform-file] [--yes] [--dry-run]` | Update a webhook; prompts on a terminal and needs `--yes` in scripts |
 
-# Invoke a function directly
-inngest dev invoke my-app-process-order --data '{"orderId": "abc"}'
-```
+### Insights, sessions and experiments
 
-The dev server runs at `http://localhost:8288` by default. Override with `--dev-url`.
-Every cloud command also works against the dev server with the global `--dev` flag
-(e.g. `inngest runs get <id> --dev`).
+| Command | Description |
+|---------|-------------|
+| `inngest insights tables` | Queryable tables and columns |
+| `inngest insights query "<sql>"` / `--file` | Run Insights SQL; text/table output renders the rows |
+| `inngest insights ask "<question>"` | Generate SQL from plain language |
+| `inngest sessions keys` / `sessions list <key>` / `sessions runs <key> <id>` | Runs grouped by session |
+| `inngest experiments list [--app --function]` | Experiments |
+| `inngest experiments get <id> --app <app> --function <fn> [--variant]` | Per-variant metrics |
 
 ### Monitoring
 
 | Command | Description |
 |---------|-------------|
-| `inngest health` | Run connectivity and configuration health checks |
-| `inngest metrics` | Show run metrics and success/failure rates |
-| `inngest backlog` | Show currently queued and running runs per function |
+| `inngest health` | Credential, event key, API and dev server checks (exit 9 on failure) |
+| `inngest metrics [--since --app --function --status]` | Counts per status, success/failure rates (percent of finished runs) and `p50Ms`/`p90Ms`/`p99Ms` |
+| `inngest backlog [--since --app --function]` | Queued and running runs per function |
+
+### Dev server
+
+Requires the Inngest dev server **v1.50.0 or later** (`npx inngest-cli@latest dev`).
+Older servers lack `/api/v2`; the CLI then reports an upgrade hint. No credentials
+are ever sent to the dev server.
+
+| Command | Description |
+|---------|-------------|
+| `inngest dev status` | Is the dev server running? (exit 9 when it is not) |
+| `inngest dev functions` / `dev runs` / `dev events` | Functions, runs and events |
+| `inngest dev send <event-name>` | Send an event |
+| `inngest dev invoke <function> [--app <app-name>]` | Invoke a function |
+
+Use the global `--dev` flag to target the dev server (e.g. `inngest runs get <id> --dev`).
+In dev mode, the app ID is the app name. Some commands behave differently:
+
+- `webhooks list`, `webhooks create`, `webhooks update`, `cancellations list`, and
+  `cancellations delete` require Inngest Cloud. With `--dev`, they exit 3 without
+  making a request.
+- `apps sync`, `apps syncs`, `env create`, `env archive`, `env unarchive`,
+  `experiments`, and `insights ask` return HTTP 501. `account usage` is also unavailable.
+- `sessions` subcommands and `insights query` return HTTP 501 unless the dev
+  server was started with `--duckdb`. `insights tables` works without it.
+- `keys list` returns an empty list. `events types --schema` lists event types
+  from the last week of events without their inferred schemas.
+- `signals send` works in dev mode and exits 5 if no run is waiting for the signal.
+
+### Raw API access
+
+`inngest api` calls any endpoint of the [Inngest REST API](https://api-docs.inngest.com) with your credentials:
 
 ```bash
-# Health check all systems
-inngest health
-
-# Metrics for the last hour
-inngest metrics --since 1h
-
-# See what's queued
-inngest backlog --output table
+inngest api /v2/runs?limit=5
+inngest api /v2/runs/<run-id>/cancel -X post --body '{}'
 ```
 
 ### Config
 
 | Command | Description |
 |---------|-------------|
-| `inngest config show` | Show all configuration values |
-| `inngest config get <key>` | Get a single configuration value |
-| `inngest config set <key> <value>` | Set a configuration value |
-| `inngest config path` | Print the config file path |
+| `inngest config show` | All values with their source (`env (VAR)`, `config` or `default`) |
+| `inngest config get <key> [--raw]` | One value |
+| `inngest config set <key> <value>` | Set a value |
+| `inngest config path` | The config file in use (honours `INNGEST_CLI_CONFIG`) |
+
+Keys: `api_key`, `signing_key`, `signing_key_fallback`, `event_key`, `active_env`,
+`api_base_url`, `dev_server_url`, `event_api_base_url`.
 
 ## Global Flags
 
@@ -249,34 +303,14 @@ inngest backlog --output table
 |------|---------|-------------|
 | `--env`, `-e` | `production` | Target environment by name or ID |
 | `--output`, `-o` | `json` | Output format: `json`, `text`, `table` |
-| `--dev` | `false` | Route requests to local dev server |
-| `--api-url` | | Override API base URL (for self-hosted Inngest; credentials are only sent over `https://` or to localhost) |
+| `--fields` | | Keep only these comma-separated keys in each output item |
+| `--dev` | `false` | Route requests to the local dev server |
+| `--api-url` | | Override API base URL (self-hosted; credentials are only sent over `https://` or to localhost) |
 | `--dev-url` | | Override dev server URL |
 | `--timeout` | `30s` | Per-request timeout |
 
-## Exit Codes
-
-| Code | Meaning |
-|------|---------|
-| `0` | Success |
-| `1` | Error (bad input, API or network failure) |
-| `2` | Interrupted (Ctrl+C / SIGTERM) |
-| `4` | Credential rejected by the API (401/403) |
-
-A rejected credential never produces an empty result with exit 0.
-
-## Output Formats
-
-All commands support three output formats via `--output`:
-
-- **json** (default) — structured JSON, ideal for piping to `jq` or parsing in scripts
-- **text** — human-readable key-value output
-- **table** — tabular output for terminal viewing
-
-```bash
-inngest functions list --output table
-inngest runs list -o json | jq '.runs[].status'
-```
+GET requests are retried on 5xx and network errors; 429s are retried for every
+request, honouring `Retry-After` (capped at 30s). Mutations are never retried.
 
 ## Configuration
 
@@ -288,19 +322,21 @@ Config is stored in the OS config directory (0600 permissions): `~/.config/innge
 
 | Variable | Description |
 |----------|-------------|
-| `INNGEST_API_KEY` | API key for Inngest Cloud API access (recommended) |
-| `INNGEST_SIGNING_KEY` | Signing key for Inngest Cloud API access |
-| `INNGEST_EVENT_KEY` | Event key for sending events via the Event API |
-| `INNGEST_CLI_CONFIG` | Override config file path |
+| `INNGEST_API_KEY` | API key for the REST API (recommended) |
+| `INNGEST_SIGNING_KEY` | Signing key (REST API; required for v1 commands) |
+| `INNGEST_SIGNING_KEY_FALLBACK` | Fallback signing key, tried on 401 during key rotation |
+| `INNGEST_EVENT_KEY` | Event key for the Event API |
+| `INNGEST_EVENT_API_BASE_URL` | Event API host (default `https://inn.gs`; a custom `--api-url` is used otherwise) |
+| `INNGEST_CLI_CONFIG` | Config file path: an absolute path ending in `.json` (anything else is an error) |
 
 Environment variables take precedence over config file values.
 
-```bash
-# View all settings and their sources
-inngest config show
+### Shell completion
 
-# Set a value
-inngest config set active_env staging
+```bash
+inngest completion zsh > "${fpath[1]}/_inngest"      # zsh
+inngest completion bash > /etc/bash_completion.d/inngest
+inngest completion fish > ~/.config/fish/completions/inngest.fish
 ```
 
 ## Architecture
@@ -309,9 +345,9 @@ Built in Go with a focus on simplicity, reliability, and minimal dependencies.
 
 - **CLI framework**: [Cobra](https://github.com/spf13/cobra) for command parsing and flag handling
 - **HTTP client**: Raw `net/http` — no SDK dependency
-- **API**: Inngest [REST API v2](https://api-docs.inngest.com) (runs, functions, apps, envs, invoke, trace) and v1 (events); the dev server's GraphQL API when `--dev` is set
+- **API**: Inngest [REST API v2](https://api-docs.inngest.com) for nearly everything (the dev server serves the same API under `/api/v2`), v1 for run jobs, bulk cancellations and signals, and the Event API for sending events
 - **Config**: Environment variables + JSON config file
-- **Output**: JSON / text / table via `pkg/output.Printer`
+- **Output**: JSON / text / table via `pkg/output`
 - **Dependencies**: 2 direct Go modules (cobra, `golang.org/x/term`) — 5 in `go.mod` including indirect, near-zero supply chain risk
 
 ## Contributing

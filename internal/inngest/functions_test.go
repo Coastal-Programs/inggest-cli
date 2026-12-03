@@ -3,7 +3,6 @@ package inngest
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -34,8 +33,13 @@ func TestListFunctions_CloudAttachesApp(t *testing.T) {
 	if len(fn.Triggers) != 1 || fn.Triggers[0].Condition != "event.data.ok" {
 		t.Errorf("triggers = %+v, want condition decoded from \"if\"", fn.Triggers)
 	}
-	if fn.Configuration == nil || fn.Configuration.Retries.Value != 4 || fn.Configuration.Concurrency[0].Limit.Value != 10 {
-		t.Errorf("configuration = %+v", fn.Configuration)
+	cfg := fn.Configuration
+	if cfg == nil || cfg.Retries.Value != 4 || cfg.Concurrency[0].Limit.Value != 10 || !cfg.Concurrency[0].Limit.IsPlanLimit ||
+		cfg.Singleton == nil || cfg.Singleton.Mode != "SKIP" || len(cfg.Cancellations) != 1 || cfg.Cancellations[0].Timeout != "1h" {
+		t.Errorf("configuration = %+v", cfg)
+	}
+	if fn.FailureHandler == nil || fn.FailureHandler.Slug != "on-fail" {
+		t.Errorf("failureHandler = %+v", fn.FailureHandler)
 	}
 	if fns[1].App.Name != "Other App" {
 		t.Errorf("second fn app = %+v", fns[1].App)
@@ -75,25 +79,9 @@ func TestGetFunction(t *testing.T) {
 }
 
 func TestListFunctions_CloudError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusForbidden, testUnauthorized)
-	}))
-	defer srv.Close()
+	srv := newErrorServer(t, http.StatusForbidden, testUnauthorized)
 	if _, err := newCloudClient(srv).ListFunctions(context.Background()); !IsAuthError(err) {
 		t.Fatalf("want auth error, got %v", err)
-	}
-}
-
-func TestListFunctions_Dev(t *testing.T) {
-	srv, _ := newDevGQLServer(t, map[string]string{"DevFunctions": `{"data":{"functions":[` + testV2Fn1 + `]}}`})
-	fns, err := newDevClient(srv).ListFunctions(context.Background())
-	if err != nil || len(fns) != 1 || fns[0].Triggers[0].Condition != "event.data.ok" {
-		t.Fatalf("ListFunctions(dev) = (%+v, %v)", fns, err)
-	}
-	nilSrv, _ := newDevGQLServer(t, map[string]string{"DevFunctions": `{"data":{"functions":null}}`})
-	fns, err = newDevClient(nilSrv).ListFunctions(context.Background())
-	if err != nil || fns == nil || len(fns) != 0 {
-		t.Errorf("null functions = (%v, %v), want empty slice", fns, err)
 	}
 }
 
@@ -132,38 +120,6 @@ func TestInvokeFunction_CloudDefaults(t *testing.T) {
 	})
 	if _, err := newCloudClient(srv).InvokeFunction(context.Background(), testAppID1, testFnID1, nil, ""); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestInvokeFunction_Dev(t *testing.T) {
-	srv, rec := newDevGQLServer(t, map[string]string{
-		"DevFunctions": `{"data":{"functions":[{"id":"` + testFnID1 + `","slug":"` + testSlugSend + `"}]}}`,
-		"DevInvoke":    `{"data":{"invokeFunction":true}}`,
-		"DevRuns":      `{"data":{"runs":{"edges":[{"node":{"id":"` + testRunID1 + `","status":"QUEUED"}}],"pageInfo":{}}}}`,
-	})
-	res, err := newDevClient(srv).InvokeFunction(context.Background(), "", testSlugSend, map[string]any{"a": 1}, "")
-	if err != nil || res.RunID != testRunID1 {
-		t.Fatalf("InvokeFunction(dev) = (%+v, %v)", res, err)
-	}
-	// The final call is the DevRuns poll scoped to the resolved function UUID.
-	filter := rec.last(t).Variables["filter"].(map[string]any)
-	if ids := filter["functionIDs"].([]any); len(ids) != 1 || ids[0] != testFnID1 {
-		t.Errorf("poll functionIDs = %v", ids)
-	}
-}
-
-func TestInvokeFunction_DevErrors(t *testing.T) {
-	unknown, _ := newDevGQLServer(t, map[string]string{"DevFunctions": `{"data":{"functions":[]}}`})
-	if _, err := newDevClient(unknown).InvokeFunction(context.Background(), "", "nope", nil, ""); err == nil || !strings.Contains(err.Error(), "not found on dev server") {
-		t.Errorf("unknown slug error = %v", err)
-	}
-
-	rejected, _ := newDevGQLServer(t, map[string]string{
-		"DevFunctions": `{"data":{"functions":[{"id":"` + testFnID1 + `","slug":"` + testSlugSend + `"}]}}`,
-		"DevInvoke":    `{"data":{"invokeFunction":false}}`,
-	})
-	if _, err := newDevClient(rejected).InvokeFunction(context.Background(), "", testSlugSend, nil, ""); err == nil || !strings.Contains(err.Error(), "did not accept") {
-		t.Errorf("rejected invoke error = %v", err)
 	}
 }
 
@@ -233,4 +189,86 @@ func TestListFunctions_PerAppError(t *testing.T) {
 
 	_, err := newCloudClient(srv).ListFunctions(context.Background())
 	requireErrContains(t, err, "list functions for app "+testAppID1)
+}
+
+func TestListFunctions_Dev(t *testing.T) {
+	srv := newDevServer(t, map[string]v2Route{
+		"GET /api/v2/apps": staticRoute(`{"data": [` + testV2App1 + `], "page": {"hasMore": false}}`),
+		"GET /api/v2/apps/" + testAppID1 + "/functions": staticRoute(`{"data": [` + testV2Fn1 + `], "page": {"hasMore": false}}`),
+	})
+	fns, err := newDevClient(srv).ListFunctions(context.Background())
+	if err != nil || len(fns) != 1 || fns[0].Triggers[0].Condition != "event.data.ok" || fns[0].App.Name != testMyApp {
+		t.Fatalf("ListFunctions(dev) = (%+v, %v)", fns, err)
+	}
+}
+
+func TestGetFunction_LegacyAppPrefixedSlug(t *testing.T) {
+	srv, _ := newV2Server(t, cloudFunctionsRoutes())
+	fn, err := newCloudClient(srv).GetFunction(context.Background(), testAppID1+"-"+testFnID1)
+	if err != nil || fn.ID != testFnID1 {
+		t.Fatalf("GetFunction = (%+v, %v)", fn, err)
+	}
+	if _, err := newCloudClient(srv).GetFunction(context.Background(), "nope"); !IsNotFound(err) {
+		t.Errorf("unknown function should be a 404 APIError, got %v", err)
+	}
+}
+
+func TestMatchesFunction(t *testing.T) {
+	fn := Function{ID: "f", Slug: "app-f", App: &App{ID: "app"}}
+	for _, ref := range []string{"f", "app-f"} {
+		if !MatchesFunction(fn, ref) {
+			t.Errorf("%q should match", ref)
+		}
+	}
+	if MatchesFunction(Function{ID: "f"}, "app-f") || MatchesFunction(fn, "g") {
+		t.Error("unexpected match")
+	}
+}
+
+func TestGetAppFunction(t *testing.T) {
+	srv, _ := newV2Server(t, map[string]v2Route{
+		"GET /v2/apps/" + testAppID1 + "/functions/" + testAppID1 + "-" + testFnID1: staticRoute(`{"data": {"id": "` + testFnID1 + `", "slug": "` + testSlugSend + `"}}`),
+	})
+	c := newCloudClient(srv)
+	fn, err := c.GetAppFunction(context.Background(), testAppID1, testAppID1+"-"+testFnID1)
+	if err != nil || fn.ID != testFnID1 || fn.App == nil || fn.App.ID != testAppID1 {
+		t.Fatalf("GetAppFunction = (%+v, %v)", fn, err)
+	}
+
+	withApp, _ := newV2Server(t, map[string]v2Route{
+		"GET /v2/apps/" + testAppID1 + "/functions/" + testFnID1: staticRoute(`{"data": ` + testV2Fn1 + `}`),
+	})
+	fn, err = newCloudClient(withApp).GetAppFunction(context.Background(), testAppID1, testFnID1)
+	if err != nil || fn.App.ID != testAppID1 {
+		t.Fatalf("GetAppFunction = (%+v, %v)", fn, err)
+	}
+
+	missing := newErrorServer(t, http.StatusNotFound, testNotFoundResp)
+	if _, err := newCloudClient(missing).GetAppFunction(context.Background(), testAppID1, "x"); !IsNotFound(err) {
+		t.Fatalf("want 404, got %v", err)
+	}
+}
+
+func TestInvokeFunction_DuplicateReturnsEarlierRun(t *testing.T) {
+	srv := newErrorServer(t, http.StatusConflict,
+		`{"data": {"runId": "`+testRunID2+`"}, "errors": [{"code": "idempotency_conflict", "message": "duplicate"}]}`)
+	res, err := newCloudClient(srv).InvokeFunction(context.Background(), testAppID1, testFnID1, nil, "k1")
+	if err != nil || res.RunID != testRunID2 || !res.Duplicate {
+		t.Fatalf("InvokeFunction = (%+v, %v), want the earlier run marked duplicate", res, err)
+	}
+
+	noRun := newErrorServer(t, http.StatusConflict, `{"data": {}, "errors": [{"code": "idempotency_conflict", "message": "duplicate"}]}`)
+	if _, err := newCloudClient(noRun).InvokeFunction(context.Background(), testAppID1, testFnID1, nil, "k1"); err == nil {
+		t.Fatal("a 409 without a run ID must stay an error")
+	}
+}
+
+func TestInvokeFunction_Dev(t *testing.T) {
+	srv := newDevServer(t, map[string]v2Route{
+		"POST /api/v2/apps/" + testAppID1 + "/functions/" + testFnID1 + "/invoke": staticRoute(`{"data": {"runId": "` + testRunID1 + `"}}`),
+	})
+	res, err := newDevClient(srv).InvokeFunction(context.Background(), testAppID1, testFnID1, map[string]any{"a": 1}, "")
+	if err != nil || res.RunID != testRunID1 {
+		t.Fatalf("InvokeFunction(dev) = (%+v, %v)", res, err)
+	}
 }

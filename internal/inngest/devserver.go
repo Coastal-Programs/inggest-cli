@@ -10,13 +10,12 @@ import (
 
 // DevServerInfo is the response from GET /dev.
 type DevServerInfo struct {
-	Version      string     `json:"version"`
-	StartOpts    any        `json:"startOpts,omitempty"`
-	Functions    []Function `json:"functions"`
-	EventKeyHash string     `json:"eventKeyHash,omitempty"`
+	Version   string     `json:"version"`
+	StartOpts any        `json:"startOpts,omitempty"`
+	Functions []Function `json:"functions"`
 }
 
-// GetDevInfo fetches dev server info (GET /dev).
+// GetDevInfo fetches dev server info (GET /dev). No credentials are sent.
 func (c *Client) GetDevInfo(ctx context.Context) (*DevServerInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.devURL("dev"), nil)
 	if err != nil {
@@ -24,13 +23,13 @@ func (c *Client) GetDevInfo(ctx context.Context) (*DevServerInfo, error) {
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.do(req)
+	resp, err := c.doProbe(req)
 	if err != nil {
 		return nil, fmt.Errorf("inngest: dev info request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return nil, fmt.Errorf("inngest: read dev info response: %w", err)
 	}
@@ -54,7 +53,7 @@ func (c *Client) IsDevServerRunning(ctx context.Context) bool {
 		return false
 	}
 
-	resp, err := c.do(req)
+	resp, err := c.doProbe(req)
 	if err != nil {
 		return false
 	}

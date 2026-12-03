@@ -65,9 +65,11 @@ func runBinary(t *testing.T, configPath string, args ...string) (stdout, stderr 
 	cmd.Env = append(os.Environ(),
 		"INNGEST_CLI_CONFIG="+configPath,
 		// Clear signing/event keys to avoid interference from the host env.
+		"INNGEST_API_KEY=",
 		"INNGEST_SIGNING_KEY=",
 		"INNGEST_EVENT_KEY=",
 		"INNGEST_SIGNING_KEY_FALLBACK=",
+		"INNGEST_EVENT_API_BASE_URL=",
 	)
 	var outBuf, errBuf strings.Builder
 	cmd.Stdout = &outBuf
@@ -145,8 +147,8 @@ func TestBinary_AuthLoginInvalidKey(t *testing.T) {
 	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
 
 	_, stderr, exitCode := runBinary(t, cfgPath, "auth", "login", "--signing-key", "bad-key")
-	if exitCode != 1 {
-		t.Fatalf("expected exit code 1, got %d", exitCode)
+	if exitCode != 3 {
+		t.Fatalf("expected exit code 3, got %d", exitCode)
 	}
 
 	if !strings.Contains(stderr, "signkey-") {
@@ -187,8 +189,8 @@ func TestBinary_DevStatusOffline(t *testing.T) {
 
 	// Point dev server to a port that's (almost certainly) not running anything.
 	stdout, _, exitCode := runBinary(t, cfgPath, "dev", "status", "--dev-url", "http://127.0.0.1:19876")
-	if exitCode != 0 {
-		t.Fatalf("expected exit code 0, got %d (dev status should succeed even when offline)", exitCode)
+	if exitCode != 9 {
+		t.Fatalf("expected exit code 9 (check failed) when the dev server is offline, got %d", exitCode)
 	}
 
 	output := strings.ToLower(stdout)
@@ -232,5 +234,62 @@ func TestBinary_OutputFormats(t *testing.T) {
 	_, _, exitCode = runBinary(t, cfgPath, "version", "-o", "table")
 	if exitCode != 0 {
 		t.Fatalf("expected exit code 0 for table format, got %d", exitCode)
+	}
+}
+
+func TestBinary_UsageErrorsExitThree(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	cfgPath := tempConfigEnv(t)
+	for _, args := range [][]string{
+		{"runs", "list", "--function", "x"},
+		{"-o", "yaml", "version"},
+		{"nonexistent"},
+		{"runs", "get"},
+	} {
+		_, stderr, exitCode := runBinary(t, cfgPath, args...)
+		if exitCode != 3 {
+			t.Errorf("%v: exit code = %d, want 3", args, exitCode)
+		}
+		var payload struct {
+			Error struct {
+				Message  string `json:"message"`
+				Code     string `json:"code"`
+				ExitCode int    `json:"exitCode"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(stderr), &payload); err != nil || payload.Error.Code != "usage" || payload.Error.ExitCode != 3 {
+			t.Errorf("%v: stderr = %q", args, stderr)
+		}
+	}
+}
+
+func TestBinary_CommandsTree(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	cfgPath := tempConfigEnv(t)
+	stdout, _, exitCode := runBinary(t, cfgPath, "commands")
+	if exitCode != 0 {
+		t.Fatalf("exit code = %d", exitCode)
+	}
+	var tree struct {
+		Name     string `json:"name"`
+		Commands []struct {
+			Name string `json:"name"`
+		} `json:"commands"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &tree); err != nil || tree.Name != "inngest" {
+		t.Fatalf("tree = %v (%v)", tree, err)
+	}
+	names := map[string]bool{}
+	for _, c := range tree.Commands {
+		names[c.Name] = true
+	}
+	for _, want := range []string{"runs", "functions", "events", "insights", "sessions", "experiments", "keys", "webhooks"} {
+		if !names[want] {
+			t.Errorf("command tree is missing %q", want)
+		}
 	}
 }

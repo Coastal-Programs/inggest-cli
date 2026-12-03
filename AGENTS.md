@@ -42,9 +42,10 @@ Run `make check` and `make test` before committing.
 
 ```
 cmd/inngest/main.go                  # entry point, ldflags: version
-internal/cli/root.go                 # root Cobra command, --env/--output/--dev flags
-internal/cli/commands/               # one file per command group
-internal/inngest/                    # Inngest API client (GraphQL + REST + dev server)
+internal/cli/root.go                 # root Cobra command, global flags, error printing + exit codes
+internal/cli/clierr/                 # exit-code table and usage/conflict/check-failed wrappers
+internal/cli/commands/               # one file per command group; shared helpers in helpers.go
+internal/inngest/                    # Inngest API client (REST v2 + v1 + Event API; dev server via /api/v2)
 internal/common/config/config.go     # config load/save, env var fallbacks
 pkg/output/output.go                 # JSON / text / table formatter
 scripts/release.sh                   # cross-platform release builder

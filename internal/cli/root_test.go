@@ -4,15 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/Coastal-Programs/inggest-cli/internal/cli/clierr"
 	"github.com/Coastal-Programs/inggest-cli/internal/cli/state"
 	"github.com/Coastal-Programs/inggest-cli/internal/common/config"
-	"github.com/Coastal-Programs/inggest-cli/internal/inngest"
+	"github.com/Coastal-Programs/inggest-cli/pkg/output"
 )
 
 func TestNewRootCmd_HasAllSubcommands(t *testing.T) {
@@ -21,7 +25,8 @@ func TestNewRootCmd_HasAllSubcommands(t *testing.T) {
 	expected := []string{
 		"auth", "version", "config", "dev", "events",
 		"functions", "runs", "env", "health", "metrics", "backlog",
-		"apps", "api",
+		"apps", "api", "cancellations", "signals", "keys", "webhooks",
+		"account", "insights", "sessions", "experiments", "commands",
 	}
 
 	subs := cmd.Commands()
@@ -40,7 +45,7 @@ func TestNewRootCmd_HasAllSubcommands(t *testing.T) {
 func TestNewRootCmd_GlobalFlags(t *testing.T) {
 	cmd := newRootCmd()
 
-	expectedFlags := []string{"output", "env", "api-url", "dev", "dev-url", "timeout"}
+	expectedFlags := []string{"output", "fields", "env", "api-url", "dev", "dev-url", "timeout"}
 	for _, name := range expectedFlags {
 		if cmd.PersistentFlags().Lookup(name) == nil {
 			t.Errorf("missing persistent flag %q", name)
@@ -91,36 +96,11 @@ func TestExecute_SetsVersion(t *testing.T) {
 	// Reset before test
 	state.AppVersion = ""
 
-	if code := Execute("v1.2.3"); code != ExitOK {
+	if code := Execute("v1.2.3"); code != clierr.ExitOK {
 		t.Fatalf("Execute returned exit code %d", code)
 	}
 	if state.AppVersion != "v1.2.3" {
 		t.Errorf("expected AppVersion %q, got %q", "v1.2.3", state.AppVersion)
-	}
-}
-
-func TestExitCodeFor(t *testing.T) {
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	tests := []struct {
-		name string
-		ctx  context.Context
-		err  error
-		want int
-	}{
-		{"generic error", context.Background(), errors.New("boom"), ExitError},
-		{"auth error", context.Background(), &inngest.APIError{StatusCode: http.StatusUnauthorized}, ExitAuth},
-		{"wrapped auth error", context.Background(), errors.Join(errors.New("listing runs"), &inngest.APIError{StatusCode: http.StatusForbidden}), ExitAuth},
-		{"interrupted", cancelled, errors.New("request cancelled"), ExitCancel},
-		{"context.Canceled", context.Background(), context.Canceled, ExitCancel},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := exitCodeFor(tt.ctx, tt.err); got != tt.want {
-				t.Errorf("exitCodeFor() = %d, want %d", got, tt.want)
-			}
-		})
 	}
 }
 
@@ -149,8 +129,8 @@ func TestExecute_BadCredentialExitsAuth(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error for a rejected credential")
 	}
-	if got := exitCodeFor(context.Background(), err); got != ExitAuth {
-		t.Errorf("exit code = %d, want %d (err: %v)", got, ExitAuth, err)
+	if got := clierr.ExitCode(context.Background(), err); got != clierr.ExitAuth {
+		t.Errorf("exit code = %d, want %d (err: %v)", got, clierr.ExitAuth, err)
 	}
 }
 
@@ -205,10 +185,12 @@ func TestNewRootCmd_PersistentPreRunE(t *testing.T) {
 func TestNewRootCmd_FlagsOverrideConfig(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "cli.json")
 	cfg := config.Config{
-		ActiveEnv:    "staging",
-		APIBaseURL:   "https://config-api.example.com",
-		DevServerURL: "http://localhost:9999",
+		ActiveEnv:       "staging",
+		APIBaseURL:      "config-api.example.com",
+		DevServerURL:    "localhost:9999",
+		EventAPIBaseURL: "config-events.example.com",
 	}
+	t.Setenv("INNGEST_EVENT_API_BASE_URL", "https://events.example.com/proxy")
 	data, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -293,7 +275,188 @@ func TestExecute_ErrorPathReturnsExitCode(t *testing.T) {
 	})
 
 	code := Execute("v0.0.0-test")
-	if code == ExitOK {
-		t.Fatal("expected a non-zero exit code for an unknown command")
+	if code != clierr.ExitUsage {
+		t.Fatalf("exit code = %d, want %d for an unknown command", code, clierr.ExitUsage)
 	}
+}
+
+// useTempConfig points the CLI at an empty config file for one test.
+func useTempConfig(t *testing.T) {
+	t.Helper()
+	cfgPath := filepath.Join(t.TempDir(), "cli.json")
+	if err := os.WriteFile(cfgPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config.ResetForTest()
+	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
+}
+
+// runRoot executes the root command with args and returns the error.
+func runRoot(t *testing.T, args ...string) error {
+	t.Helper()
+	cmd := newRootCmd()
+	cmd.SetArgs(args)
+	t.Cleanup(func() { output.SetFields(nil) })
+	return cmd.ExecuteContext(context.Background())
+}
+
+func TestUsageErrorsExitThree(t *testing.T) {
+	useTempConfig(t)
+	cases := map[string][]string{
+		"unknown output format": {"-o", "yaml", "version"},
+		"unknown flag":          {"version", "--no-such-flag"},
+		"bad flag value":        {"--timeout", "soon", "version"},
+		"unknown command":       {"no-such-command"},
+		"unknown subcommand":    {"runs", "bogus"},
+		"wrong arg count":       {"runs", "get"},
+		"missing required flag": {"apps", "sync", "my-app"},
+	}
+	for name, args := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := runRoot(t, args...)
+			if got := clierr.ExitCode(context.Background(), err); got != clierr.ExitUsage {
+				t.Errorf("exit code = %d, want %d (err: %v)", got, clierr.ExitUsage, err)
+			}
+		})
+	}
+}
+
+func TestInvalidBaseURLsExitThree(t *testing.T) {
+	cases := []struct {
+		source, value, configJSON, eventEnv string
+		flags                               []string
+	}{
+		{source: "--api-url", value: "localhost:1", flags: []string{"--api-url", "localhost:1"}},
+		{source: "--dev-url", value: "ftp://localhost", flags: []string{"--dev-url", "ftp://localhost"}},
+		{source: "api_base_url", value: "https:///v2", configJSON: `{"api_base_url":"https:///v2"}`},
+		{source: "dev_server_url", value: "http://:8288", configJSON: `{"dev_server_url":"http://:8288"}`},
+		{source: "event_api_base_url", value: "https://%zz", configJSON: `{"event_api_base_url":"https://%zz"}`},
+		{
+			source: "INNGEST_EVENT_API_BASE_URL", value: "//events.example.com",
+			configJSON: `{"event_api_base_url":"https://events.example.com"}`, eventEnv: "//events.example.com",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.source, func(t *testing.T) {
+			useTempConfig(t)
+			t.Setenv("INNGEST_EVENT_API_BASE_URL", tc.eventEnv)
+			if tc.configJSON != "" {
+				if err := os.WriteFile(os.Getenv("INNGEST_CLI_CONFIG"), []byte(tc.configJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err := runRoot(t, append(tc.flags, "version")...)
+			if got := clierr.ExitCode(context.Background(), err); got != clierr.ExitUsage {
+				t.Fatalf("exit code = %d, want %d (err: %v)", got, clierr.ExitUsage, err)
+			}
+			want := fmt.Sprintf("invalid %s %q: use https://host", tc.source, tc.value)
+			if err.Error() != want {
+				t.Errorf("error = %q, want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestConfigSet_RepairsInvalidSavedURLs(t *testing.T) {
+	useTempConfig(t)
+	t.Setenv("INNGEST_EVENT_API_BASE_URL", "")
+	path := os.Getenv("INNGEST_CLI_CONFIG")
+	if err := os.WriteFile(path, []byte(`{"api_base_url":"broken","dev_server_url":"broken","event_api_base_url":"broken"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := runRoot(t, "env", "list")
+	if got := clierr.ExitCode(context.Background(), err); got != clierr.ExitUsage {
+		t.Fatalf("env list with invalid URL: exit %d, want %d", got, clierr.ExitUsage)
+	}
+	for _, key := range []string{"api_base_url", "dev_server_url", "event_api_base_url"} {
+		if err := runRoot(t, "config", "set", key, "https://example.com"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := runRoot(t, "version"); err != nil {
+		t.Fatalf("after repairing URLs: %v", err)
+	}
+}
+
+func TestFieldsFlagSetsProjection(t *testing.T) {
+	useTempConfig(t)
+	cmd := newRootCmd()
+	cmd.SetArgs([]string{"--fields", " id, ,status ", "version"})
+	t.Cleanup(func() { output.SetFields(nil) })
+	stdout := captureStdout(t, func() {
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	got := output.Fields()
+	if len(got) != 2 || got[0] != "id" || got[1] != "status" {
+		t.Errorf("fields = %q", got)
+	}
+	if !strings.Contains(stdout, `"id": null`) {
+		t.Errorf("projection not applied: %s", stdout)
+	}
+}
+
+func TestReportError(t *testing.T) {
+	outputFormat = "json"
+	stderr := captureStderr(t, func() {
+		if code := reportError(context.Background(), clierr.Usagef("bad --limit")); code != clierr.ExitUsage {
+			t.Errorf("code = %d", code)
+		}
+	})
+	var payload struct {
+		Error output.ErrorInfo `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(stderr), &payload); err != nil {
+		t.Fatalf("stderr not JSON: %v (%q)", err, stderr)
+	}
+	if payload.Error.Code != "usage" || payload.Error.ExitCode != clierr.ExitUsage || payload.Error.Message != "bad --limit" {
+		t.Errorf("payload = %+v", payload.Error)
+	}
+
+	outputFormat = "text"
+	stderr = captureStderr(t, func() { reportError(context.Background(), errors.New("boom")) })
+	if stderr != "Error: boom\n" {
+		t.Errorf("text error = %q", stderr)
+	}
+
+	// An invalid -o value still reports the error as JSON.
+	outputFormat = "yaml"
+	stderr = captureStderr(t, func() { reportError(context.Background(), errors.New("boom")) })
+	if !strings.HasPrefix(stderr, `{"error":`) {
+		t.Errorf("fallback error = %q", stderr)
+	}
+	outputFormat = "json"
+}
+
+// captureStderr redirects os.Stderr while fn runs.
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	return capture(t, &os.Stderr, fn)
+}
+
+// captureStdout redirects os.Stdout while fn runs.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	return capture(t, &os.Stdout, fn)
+}
+
+func capture(t *testing.T, target **os.File, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := *target
+	*target = w
+	done := make(chan string)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
+	fn()
+	_ = w.Close()
+	*target = old
+	return <-done
 }

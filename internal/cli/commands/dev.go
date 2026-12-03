@@ -4,10 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/Coastal-Programs/inggest-cli/internal/cli/clierr"
 	"github.com/Coastal-Programs/inggest-cli/internal/cli/state"
 	"github.com/Coastal-Programs/inggest-cli/internal/inngest"
 	"github.com/Coastal-Programs/inggest-cli/pkg/output"
@@ -18,7 +18,8 @@ func NewDevCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "dev",
 		Short: "Interact with the local Inngest dev server",
-		Long: `Commands for the local Inngest dev server at localhost:8288. No cloud auth required.
+		Long: `Commands for the local Inngest dev server (default localhost:8288). No cloud auth
+is needed or sent. Requires dev server v1.50.0 or later (npx inngest-cli@latest dev).
 
 Every cloud command also works against the dev server with the global --dev flag
 (e.g. "inngest runs list --dev"); this group is a shorthand for the common ones.`,
@@ -47,21 +48,22 @@ func newDevClient() *inngest.Client {
 func newDevStatusCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
-		Short: "Check if the local dev server is running",
+		Short: "Check if the local dev server is running (exits 9 when it is not)",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client := newDevClient()
-			format := output.Format(state.Output)
-
-			info, err := client.GetDevInfo(cmd.Context())
+			info, err := newDevClient().GetDevInfo(cmd.Context())
 			var netErr *url.Error
 			switch {
 			case errors.As(err, &netErr):
 				// Transport failure: nothing is listening.
-				return output.Print(map[string]any{
+				if perr := output.Print(map[string]any{
 					"status":  "offline",
 					"url":     state.DevServer,
 					"message": "Dev server is not reachable. Start it with: npx inngest-cli@latest dev",
-				}, format)
+				}, outFormat()); perr != nil {
+					return perr
+				}
+				return clierr.CheckFailedf("dev server is not reachable at %s", state.DevServer)
 			case err != nil:
 				// Something answered but not like a dev server (wrong port, bad JSON).
 				return fmt.Errorf("fetching dev server info: %w", err)
@@ -72,7 +74,7 @@ func newDevStatusCmd() *cobra.Command {
 				"url":       state.DevServer,
 				"version":   info.Version,
 				"functions": len(info.Functions),
-			}, format)
+			}, outFormat())
 		},
 	}
 }
@@ -81,188 +83,126 @@ func newDevFunctionsCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "functions",
 		Short: "List functions registered with the dev server",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client := newDevClient()
-			format := output.Format(state.Output)
-
-			functions, err := client.ListFunctions(cmd.Context())
+			functions, err := newDevClient().ListFunctions(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("querying functions: %w", err)
 			}
-			if format == output.FormatTable {
-				return printFunctionsTable(functions)
-			}
-			return output.Print(functions, format)
+			return printList(functions, inngest.Page{}, functionRows(functions))
 		},
 	}
 }
 
 func newDevRunsCmd() *cobra.Command {
 	var (
-		limit    int
-		status   string
-		since    string
-		function string
+		limit  int
+		since  string
+		filter runsFilter
 	)
 
 	cmd := &cobra.Command{
 		Use:   "runs",
 		Short: "List recent function runs from the dev server",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client := newDevClient()
-			format := output.Format(state.Output)
-
+			if limit < 1 || limit > inngest.MaxRunsPageSize {
+				return clierr.Usagef("--limit must be between 1 and %d", inngest.MaxRunsPageSize)
+			}
 			from, err := parseSince("since", since)
 			if err != nil {
 				return err
 			}
-
-			page, err := client.ListRuns(cmd.Context(), inngest.ListRunsOptions{
-				First:       limit,
-				From:        from,
-				Status:      splitCSV(status),
-				FunctionIDs: splitCSV(function),
-			})
+			opts := inngest.ListRunsOptions{First: limit, From: from}
+			if err := filter.apply(&opts); err != nil {
+				return err
+			}
+			page, err := newDevClient().ListRuns(cmd.Context(), opts)
 			if err != nil {
 				return fmt.Errorf("querying runs: %w", err)
 			}
-
-			if format == output.FormatTable {
-				return printRunsTable(page.Runs)
-			}
-			return output.Print(page, format)
+			return printList(page.Runs, page.Page, runRows(page.Runs))
 		},
 	}
 
-	cmd.Flags().IntVar(&limit, "limit", 20, "Maximum number of runs to return")
-	cmd.Flags().StringVar(&status, "status", "", "Filter by run status (comma-separated, e.g. COMPLETED,FAILED)")
+	cmd.Flags().IntVar(&limit, "limit", 20, "Runs per page (1–100)")
 	cmd.Flags().StringVar(&since, "since", "1h", "Show runs since this duration ago (e.g. 1h, 30m, 24h)")
-	cmd.Flags().StringVar(&function, "function", "", "Filter by function ID (comma-separated)")
-
+	filter.register(cmd)
 	return cmd
 }
 
 func newDevSendCmd() *cobra.Command {
-	var (
-		data     string
-		dataFile string
-	)
+	var f sendEventFlags
 
 	cmd := &cobra.Command{
 		Use:   "send <event-name>",
 		Short: "Send an event to the dev server",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client := newDevClient()
-			format := output.Format(state.Output)
-
-			eventData, err := readJSONInput(data, dataFile)
-			if err != nil {
-				return err
-			}
-			if eventData == nil {
-				eventData = map[string]any{}
-			}
-
-			ids, err := client.SendEvent(cmd.Context(), inngest.EventInput{
-				Name: args[0],
-				Data: eventData,
-				TS:   time.Now().UnixMilli(),
-			})
-			if err != nil {
-				return fmt.Errorf("sending event: %w", err)
-			}
-
-			return output.Print(map[string]any{
-				"event_name": args[0],
-				"event_ids":  ids,
-			}, format)
+			return f.send(cmd, newDevClient(), args[0])
 		},
 	}
 
-	cmd.Flags().StringVar(&data, "data", "", "Event data as a JSON string")
-	cmd.Flags().StringVar(&dataFile, "data-file", "", `Read event data from a file ("-" for stdin)`)
-
+	f.register(cmd)
 	return cmd
 }
 
 func newDevInvokeCmd() *cobra.Command {
-	var (
-		data     string
-		dataFile string
-	)
+	var app, data, dataFile string
 
 	cmd := &cobra.Command{
-		Use:   "invoke <function-slug>",
+		Use:   "invoke <function>",
 		Short: "Invoke a function on the dev server",
+		Long:  "Invoke a function by slug or ID and print the run ID. In the dev server the app ID is the app name.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			client := newDevClient()
-			format := output.Format(state.Output)
-
-			payload, err := readJSONInput(data, dataFile)
+			payload, err := readObjectInput(data, dataFile)
 			if err != nil {
 				return err
 			}
-			if payload == nil {
-				payload = map[string]any{}
+			fn, err := resolveFunction(cmd.Context(), client, args[0], app)
+			if err != nil {
+				return fmt.Errorf("resolving function: %w", err)
 			}
-
-			runID, err := client.InvokeDevFunction(cmd.Context(), args[0], payload)
+			result, err := client.InvokeFunction(cmd.Context(), fn.App.ID, fn.ID, payload, "")
 			if err != nil {
 				return fmt.Errorf("invoking function: %w", err)
 			}
-
-			return output.Print(map[string]any{
-				"function_slug": args[0],
-				"run_id":        runID,
-			}, format)
+			return output.Print(result, outFormat())
 		},
 	}
 
-	cmd.Flags().StringVar(&data, "data", "", "Event payload as a JSON string")
-	cmd.Flags().StringVar(&dataFile, "data-file", "", `Read event payload from a file ("-" for stdin)`)
-
+	cmd.Flags().StringVar(&app, "app", "", "App name that owns the function")
+	cmd.Flags().StringVarP(&data, "data", "d", "", "Event data as a JSON object")
+	cmd.Flags().StringVar(&dataFile, "data-file", "", `Read event data from a file ("-" for stdin)`)
 	return cmd
 }
 
 func newDevEventsCmd() *cobra.Command {
-	var (
-		limit int
-		name  string
-		since string
-	)
+	var f eventsListFlags
 
 	cmd := &cobra.Command{
 		Use:   "events",
 		Short: "List recent events from the dev server",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client := newDevClient()
-			format := output.Format(state.Output)
-
-			opts := inngest.ListEventsOptions{Name: name, Limit: limit}
-			if since != "" {
-				from, err := parseSince("since", since)
-				if err != nil {
-					return err
-				}
-				opts.ReceivedAfter = from
+			opts, err := f.options()
+			if err != nil {
+				return err
 			}
-
-			events, err := client.ListEvents(cmd.Context(), opts)
+			events, page, err := newDevClient().ListEvents(cmd.Context(), opts)
 			if err != nil {
 				return fmt.Errorf("querying events: %w", err)
 			}
-			if format == output.FormatTable {
-				return printEventsTable(events)
-			}
-			return output.Print(events, format)
+			return printList(events, page, eventRows(events))
 		},
 	}
 
-	cmd.Flags().IntVar(&limit, "limit", 20, "Maximum number of events to return")
-	cmd.Flags().StringVar(&name, "name", "", "Filter by event name")
-	cmd.Flags().StringVar(&since, "since", "", "Only events received within this duration (e.g. 1h)")
-
+	cmd.Flags().IntVar(&f.limit, "limit", 0, "Events per page: 1–50, or 1–5 with --payload (default 20)")
+	cmd.Flags().StringVar(&f.names, "name", "", "Exact event names (comma-separated)")
+	cmd.Flags().StringVar(&f.since, "since", "", "Only events received within this duration (default 1h)")
+	cmd.Flags().StringVar(&f.cursor, "after", "", "Pagination cursor (page.cursor from the previous response)")
+	cmd.Flags().BoolVar(&f.payload, "payload", false, "Include each event's stored JSON")
 	return cmd
 }

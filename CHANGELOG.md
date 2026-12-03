@@ -1,5 +1,115 @@
 # Changelog
 
+## [Unreleased]
+
+A breaking release (MAJOR bump) that makes output and exit codes consistent for
+agents and scripts, moves `--dev` fully onto the dev server's REST v2 API, fixes
+several request-shape bugs against the Cloud API, and adds the missing v2
+features: run and function control, environments, keys, webhooks, Insights,
+sessions, experiments and scores.
+
+### Added
+- `runs wait <id...>`, `runs jobs <id>` (v1), `runs score <id>` (`--name/--value` or `--file`).
+- `runs list`: `--query` (CEL filter), `--deferred true|false`, `--all`; `SKIPPED` and `PAUSED` statuses.
+- `runs replay --from-step <step> [--input '[...]']`; `runs get --wait-timeout` (default 10m).
+- `runs watch`: NDJSON output in JSON mode, `--app`, status changes (polls queued/started/ended windows).
+- `functions pause|resume <fn...> --app` (bulk with per-function results), `functions replay`,
+  `functions cancel-runs`; `functions get|config|invoke --app` for a direct lookup.
+- `cancellations list|delete`, `signals send` (REST v1).
+- `events send-batch --file` (up to 5 000 events), `events send --ts --event-version`,
+  `events list --payload --until --all` with multiple `--name`s.
+- `apps syncs <app> [sync-id]`; `env create|archive|unarchive`.
+- `keys list [--type] [--reveal]`, `webhooks list|create|update`, `account get|usage`.
+- `insights tables|query|ask`, `sessions keys|list|runs`, `experiments list|get`.
+- `inngest commands`: the full command and flag tree as JSON.
+- Global `--fields a,b` to keep only some keys of each output item.
+- `runs cancel`, `runs replay`, `functions pause`, `functions resume`,
+  `functions replay`, `functions cancel-runs`, `cancellations delete`,
+  `env archive`, and `webhooks update` prompt for confirmation on a terminal,
+  require `--yes` (alias `--force`) in scripts, and support `--dry-run`.
+  `env unarchive` supports `--dry-run` and accepts `--yes` without prompting.
+- Config keys `api_key`, `signing_key_fallback` and `event_api_base_url`
+  (`INNGEST_EVENT_API_BASE_URL`); `config set` warns when an env var overrides the value.
+
+### Fixed
+- `events get` failed on Cloud with a 400: event runs were requested 100 per page
+  (the maximum is 40).
+- Run and trace output was requested with the deprecated `includeOutput`; traces
+  now include step input and output (`include=output`).
+- `runs list --function` without `--app` was a 400; it is now a usage error.
+- `events list`/`get` used REST v1, which rejects API keys; they now use REST v2.
+- Retries: 5xx and network errors are retried for GET requests only (mutations
+  are never retried); `Retry-After` is capped at 30s and bounded by the deadline;
+  exhausting 429 retries returned a closed response body and now returns a
+  `rate_limited` error (exit 7).
+- Event API sends now carry the SDK's event-ID seed so a retried send is not
+  duplicated, and honour `INNGEST_EVENT_API_BASE_URL` / a self-hosted `--api-url`.
+- The 409 body of a duplicate `invoke` and the 422 body of a failed `apps sync`
+  were thrown away; the earlier run ID and the sync result are now shown.
+- App SDK details were read from fields the API no longer returns; they come from `latestSync`.
+- An environment with no type now shows `PRODUCTION`.
+- `--dev` sent your Cloud credential to the dev server; it never does now.
+- `runs wait` / `invoke --wait` under `--dev` ended early on a sleeping run: the
+  dev server (v1.53, v1.54) reports it `COMPLETED` with no `endedAt`. Such a run
+  now reads as `RUNNING` (or `QUEUED`) until it really ends.
+- `functions get --app` printed the app as `{"name":"","functionCount":0}`
+  because the API returns only its ID there; the full app is now fetched.
+- `health --dev` warned that an event key was missing; the dev server needs none.
+- Reading from stdin implicitly could hang agent harnesses; stdin is read only with `--data-file -`.
+- `config show` labelled env-var values as `config` when both were set; env vars win and are labelled so.
+- `config path` ignored `INNGEST_CLI_CONFIG`; an invalid `INNGEST_CLI_CONFIG` was silently ignored and is now an error.
+- `auth login --api-key ... --signing-key <bad>` saved an invalid signing key.
+- `api -X post` failed (methods are now case-insensitive) and invalid JSON bodies are rejected up front.
+- `dev runs --limit` was unbounded; it is now 1–100.
+- The npm wrapper did not forward Ctrl+C/SIGTERM to the CLI and lost signal exit codes.
+- The release workflow now runs `go vet` and the tests before building, and no
+  longer uploads LICENSE/notices loose next to the archives.
+
+### Changed
+- **`--dev` uses the dev server's REST API (`/api/v2`)**, not GraphQL. The
+  minimum dev server is now **v1.50.0** (`npx inngest-cli@latest dev`); older
+  servers get an upgrade hint. In the dev server the app ID is the app name.
+- **Lists** print `{"data": [...], "page": {"cursor", "hasMore"}}`; single objects print bare.
+- **All JSON keys are camelCase.**
+- **Errors** print to stderr as one JSON line,
+  `{"error": {"message", "code", "status", "exitCode"}}` (`Error: …` with `-o text`).
+- **Exit codes**: 3 usage, 5 not found, 6 conflict, 7 rate limited, 8 network or
+  timeout, 9 check failed (in addition to 0, 1, 2 and 4). An unknown `-o` is a usage error.
+- `health` and `auth status` check the credential with `GET /v2/account`;
+  `auth status` exits 4 on a rejected key, `dev status` exits 9 when offline,
+  `runs get --wait`/`functions invoke --wait` exit 9 unless the run completed.
+- `metrics` rates and percentiles are numbers (`successRate` is a percent of
+  finished runs; `p50Ms`, `p90Ms`, `p99Ms`); it also counts queued, paused and skipped runs.
+- `backlog` takes `--since` and groups by function ID.
+- `runs cancel` needs `--yes` when not on a terminal.
+- `events list` defaults to the last hour (the API default) and `--after` takes `page.cursor`.
+- Event and invoke data must be a JSON object.
+- Node.js 22+ for the npm package.
+
+#### Migrating scripts
+
+| Before | Now |
+|--------|-----|
+| `runs list` → `{"runs": [...], "page": {...}}` | `{"data": [...], "page": {...}}` |
+| `functions list`, `apps list`, `env list`, `events list`, `events types`, `dev …` lists → bare arrays | `{"data": [...], "page": {...}}` |
+| run `functionID`, `appID`, `eventIDs`, `batchID` | `functionId`, `appId`, `eventIds`, `batchId` |
+| run `app` object | `appId` only |
+| event `internal_id`, `received_at`, `data`, `ts` | `id`, `receivedAt`, `payload` (with `--payload`), `occurredAt` |
+| app `sdkLanguage`, `sdkVersion`, `url` | `latestSync.sdkLanguage`, `latestSync.sdkVersion`, `latestSync.url` |
+| `events send` → `{"event_name", "event_ids"}` | `{"name", "ids"}` |
+| `dev invoke` → `{"function_slug", "run_id"}` | `{"runId", …}` (same as `functions invoke`) |
+| `runs replay` → `{"originalRunID", "newRunID"}` | `{"originalRunId", "runId"}` |
+| `runs cancel` → `{"id", "status"}` | `{"runId", "status"}` |
+| `env use` → `{"active_env"}` | `{"activeEnv"}` |
+| `auth status` snake_case keys (`api_base_url`, `signing_key_source`, `api_validation`) | camelCase (`apiBaseUrl`, `signingKeySource`, `apiValidation`) |
+| `auth login` → `api_key`, `signing_key`, … | `apiKey`, `signingKey`, … |
+| `metrics` → `"successRate": "95.2%"`, `"p50": "1.2s"` | `"successRate": 95.2`, `"p50Ms": 1200` |
+| `backlog` → `{"entries": [...]}` grouped by function name | `{"data": [...]}` with `functionId`, `appId` |
+| `config get` → `{"key", "value"}` | `{"key", "value", "source"}` |
+| errors → `{"error": "msg", "detail": "..."}` (indented) | `{"error": {"message", "code", "status", "exitCode"}}` |
+| piped stdin read automatically | `--data-file -` |
+| `runs cancel --force` | still works (alias of `--yes`) |
+
 ## [0.3.1] - 2026-09-10
 
 ### Added

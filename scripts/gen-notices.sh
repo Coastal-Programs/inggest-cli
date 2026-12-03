@@ -52,6 +52,7 @@ HDR
       exit 1
     fi
 
+    # shellcheck disable=SC2016 # the backticks are literal Markdown
     printf -- '---\n\n## %s\n\nVersion: `%s`\n\n```\n' "${m}" "${version}"
     cat "${license_file}"
     printf '```\n\n'

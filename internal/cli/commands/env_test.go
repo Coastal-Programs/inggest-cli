@@ -3,512 +3,475 @@ package commands
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/spf13/cobra"
-
+	"github.com/Coastal-Programs/inggest-cli/internal/cli/clierr"
 	"github.com/Coastal-Programs/inggest-cli/internal/cli/state"
 	"github.com/Coastal-Programs/inggest-cli/internal/common/config"
-	"github.com/Coastal-Programs/inggest-cli/internal/inngest"
 )
-
-// ---------------------------------------------------------------------------
-// Shared REST v2 fixtures and helpers (used by env/functions/events/apps/auth tests)
-// ---------------------------------------------------------------------------
 
 const (
-	envProduction = "production"
-	envStaging    = "staging"
-
-	// envListV2JSON is the GET /v2/envs envelope.
-	envListV2JSON = `{"data":[{"id":"env-1","name":"production","type":"PRODUCTION","isArchived":false,"createdAt":"2024-01-01T00:00:00Z"},{"id":"env-2","name":"staging","type":"BRANCH","isArchived":false}],"page":{"cursor":"","hasMore":false,"limit":100}}`
-
-	// v2AuthErrorJSON is the body the v2 API returns with a 401.
-	v2AuthErrorJSON = `{"errors":[{"code":"authorization_header_missing","message":"authorization header missing or invalid"}]}`
+	// envListBody has a production env with no type (protobuf omits the zero
+	// enum), a branch env and an archived test env.
+	envListBody = `{"data":[
+		{"id":"env-prod","name":"Production","isArchived":false},
+		{"id":"env-stg","name":"Staging","type":"BRANCH","isArchived":false},
+		{"id":"env-old","name":"Old","type":"TEST","isArchived":true}],"page":{"hasMore":false}}`
+	envStagingJSON = `{"id":"env-stg","name":"Staging","type":"BRANCH","isArchived":false}`
 )
 
-// v2Reply returns a handler that writes a canned JSON body with the given status.
-func v2Reply(status int, body string) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(body))
-	}
-}
-
-// runCapture executes cmd with args and returns what it printed to stdout.
-// The test fails if the command returns an error.
-func runCapture(t *testing.T, cmd *cobra.Command, args ...string) string {
+// envMockServer serves envListBody on GET /v2/envs plus extra handlers.
+func envMockServer(t *testing.T, extra map[string]http.HandlerFunc) (string, *recorder) {
 	t.Helper()
-	cmd.SetArgs(args)
-	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetErr(&bytes.Buffer{})
-	var execErr error
-	got := captureStdout(t, func() {
-		execErr = cmd.Execute()
-	})
-	if execErr != nil {
-		t.Fatalf("unexpected error running %v: %v\noutput: %s", args, execErr, got)
-	}
-	return got
+	handlers := map[string]http.HandlerFunc{"GET /v2/envs": jsonOK(envListBody)}
+	maps.Copy(handlers, extra)
+	srv, rec := newMockServer(t, handlers)
+	return srv.URL, rec
 }
 
-// runExpectErr executes cmd with args and returns the error, failing if there is none.
-func runExpectErr(t *testing.T, cmd *cobra.Command, args ...string) error {
+// envReadSavedConfig reads the config file a test saved to.
+func envReadSavedConfig(t *testing.T) config.Config {
 	t.Helper()
-	cmd.SetArgs(args)
-	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetErr(&bytes.Buffer{})
-	var execErr error
-	got := captureStdout(t, func() {
-		execErr = cmd.Execute()
-	})
-	if execErr == nil {
-		t.Fatalf("expected error running %v, got none\noutput: %s", args, got)
+	path, err := config.Path()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return execErr
-}
-
-// ---------------------------------------------------------------------------
-// Command wiring
-// ---------------------------------------------------------------------------
-
-func TestEnvCmdHasSubcommands(t *testing.T) {
-	cmd := NewEnvCmd()
-
-	want := map[string]bool{"list": false, "use": false, "get": false}
-	for _, sub := range cmd.Commands() {
-		if _, ok := want[sub.Name()]; ok {
-			want[sub.Name()] = true
-		}
-	}
-	for name, found := range want {
-		if !found {
-			t.Errorf("env command missing subcommand %q", name)
-		}
-	}
-}
-
-func TestEnvCmd_BareHelp(t *testing.T) {
-	cmd := NewEnvCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("unexpected error from bare env command: %v", err)
-	}
-	if !strings.Contains(buf.String(), "list") {
-		t.Errorf("expected help output to mention subcommands, got: %s", buf.String())
-	}
-}
-
-// ---------------------------------------------------------------------------
-// env use
-// ---------------------------------------------------------------------------
-
-func TestEnvUseUpdatesConfig(t *testing.T) {
-	cfgPath := filepath.Join(t.TempDir(), "cli.json")
-	config.ResetForTest()
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
-	state.Env = ""
-
-	got := runCapture(t, NewEnvCmd(), "use", envStaging)
-
-	var result map[string]string
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw: %s", err, got)
-	}
-	if result["status"] != "ok" || result["active_env"] != envStaging {
-		t.Errorf("unexpected output: %v", result)
-	}
-
-	if state.Config.ActiveEnv != envStaging {
-		t.Errorf("expected ActiveEnv %q, got %q", envStaging, state.Config.ActiveEnv)
-	}
-	if state.Env != envStaging {
-		t.Errorf("expected state.Env %q, got %q", envStaging, state.Env)
-	}
-
-	data, err := os.ReadFile(cfgPath)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("reading saved config: %v", err)
 	}
-	if !strings.Contains(string(data), envStaging) {
-		t.Errorf("saved config does not contain %q, got: %s", envStaging, data)
+	var cfg config.Config
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatalf("decoding saved config: %v\n%s", err, b)
 	}
-
-	// The persisted file must round-trip through the config loader.
-	config.ResetForTest()
-	loaded, err := config.Load()
-	if err != nil {
-		t.Fatalf("reloading config: %v", err)
-	}
-	if loaded.ActiveEnv != envStaging {
-		t.Errorf("expected reloaded ActiveEnv %q, got %q", envStaging, loaded.ActiveEnv)
-	}
+	return cfg
 }
 
-func TestEnvUseRequiresArg(t *testing.T) {
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
+// envMethods returns the methods of the recorded requests, in order.
+func envMethods(rec *recorder) []string {
+	reqs := rec.all()
+	out := make([]string, 0, len(reqs))
+	for _, r := range reqs {
+		out = append(out, r.Method+" "+r.Path)
+	}
+	return out
+}
 
+func TestEnvCmdHasSubcommands(t *testing.T) {
 	cmd := NewEnvCmd()
-	cmd.SetArgs([]string{"use"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	if err := cmd.Execute(); err == nil {
-		t.Fatal("expected error when no argument is provided to env use")
+	for _, name := range []string{"list", "use", "get", "create", "archive", "unarchive"} {
+		if sub, _, err := cmd.Find([]string{name}); err != nil || sub.Name() != name {
+			t.Errorf("expected subcommand %q", name)
+		}
+	}
+	if _, err := runCmd(t, NewEnvCmd()); err != nil {
+		t.Errorf("bare group should print help: %v", err)
+	}
+	archive, _, _ := cmd.Find([]string{"archive"})
+	unarchive, _, _ := cmd.Find([]string{"unarchive"})
+	if archive.Short != "Archive an environment" || unarchive.Short != "Unarchive an environment" {
+		t.Errorf("shorts = %q / %q", archive.Short, unarchive.Short)
+	}
+	if archive.Flags().Lookup("yes") == nil || archive.Flags().Lookup("dry-run") == nil ||
+		unarchive.Flags().Lookup("yes") == nil || unarchive.Flags().Lookup("dry-run") == nil {
+		t.Error("archive and unarchive both take --yes/--dry-run")
 	}
 }
-
-func TestEnvUse_SaveError(t *testing.T) {
-	config.ResetForTest()
-	t.Setenv("INNGEST_CLI_CONFIG", "/dev/null/impossible/cli.json")
-
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
-
-	err := runExpectErr(t, NewEnvCmd(), "use", envStaging)
-	if !strings.Contains(err.Error(), "saving config") {
-		t.Errorf("expected error about saving config, got: %v", err)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Printers
-// ---------------------------------------------------------------------------
-
-func TestPrintEnvTable(t *testing.T) {
-	state.Env = "Production" // active-env match is case-insensitive
-	state.Output = testOutputTable
-
-	envs := []inngest.Environment{
-		{ID: "env-1", Name: envProduction, Type: "PRODUCTION"},
-		{ID: "env-2", Name: envStaging, Type: "BRANCH"},
-	}
-
-	got := captureStdout(t, func() {
-		if err := printEnvTable(envs); err != nil {
-			t.Fatalf("printEnvTable returned error: %v", err)
-		}
-	})
-
-	for _, col := range []string{"NAME", "TYPE", "ID", "ACTIVE"} {
-		if !strings.Contains(got, col) {
-			t.Errorf("expected table header to contain %q, got:\n%s", col, got)
-		}
-	}
-	for line := range strings.SplitSeq(got, "\n") {
-		switch {
-		case strings.Contains(line, envProduction):
-			if !strings.Contains(line, "◀") {
-				t.Errorf("expected active marker on production row, got: %q", line)
-			}
-		case strings.Contains(line, envStaging):
-			if strings.Contains(line, "◀") {
-				t.Errorf("did not expect active marker on staging row, got: %q", line)
-			}
-		}
-	}
-}
-
-func TestPrintEnvDetail(t *testing.T) {
-	created := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
-	env := &inngest.Environment{
-		ID:         "env-123",
-		Name:       envProduction,
-		Type:       "PRODUCTION",
-		IsArchived: true,
-		CreatedAt:  &created,
-	}
-
-	got := captureStdout(t, func() {
-		if err := printEnvDetail(env); err != nil {
-			t.Fatalf("printEnvDetail returned error: %v", err)
-		}
-	})
-
-	for _, want := range []string{
-		"Name:          production",
-		"ID:            env-123",
-		"Type:          PRODUCTION",
-		"Created:       2024-01-02 03:04:05",
-		"Archived:      true",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("expected output to contain %q, got:\n%s", want, got)
-		}
-	}
-}
-
-func TestPrintEnvDetail_NoCreatedAt(t *testing.T) {
-	env := &inngest.Environment{ID: "env-1", Name: envStaging, Type: "BRANCH"}
-
-	got := captureStdout(t, func() {
-		if err := printEnvDetail(env); err != nil {
-			t.Fatalf("printEnvDetail returned error: %v", err)
-		}
-	})
-
-	if strings.Contains(got, "Created:") {
-		t.Errorf("did not expect Created line without CreatedAt, got:\n%s", got)
-	}
-	if !strings.Contains(got, "Archived:      false") {
-		t.Errorf("expected Archived false line, got:\n%s", got)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// env list (GET /v2/envs)
-// ---------------------------------------------------------------------------
 
 func TestEnvList_JSON(t *testing.T) {
-	var gotQuery, gotAuth, gotMethod string
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/envs": func(w http.ResponseWriter, r *http.Request) {
-			gotQuery = r.URL.RawQuery
-			gotAuth = r.Header.Get("Authorization")
-			gotMethod = r.Method
-			v2Reply(http.StatusOK, envListV2JSON)(w, r)
-		},
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
+	srvURL, rec := envMockServer(t, nil)
+	setupCloudState(t, srvURL)
 
-	got := runCapture(t, NewEnvCmd(), "list")
-
-	var envs []inngest.Environment
-	if err := json.Unmarshal([]byte(got), &envs); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw: %s", err, got)
+	got, err := runCmd(t, NewEnvCmd(), "list")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(envs) != 2 {
-		t.Fatalf("expected 2 environments, got %d: %s", len(envs), got)
+	items, page := decodeList(t, got)
+	if len(items) != 3 || page["hasMore"] != false {
+		t.Fatalf("items = %v page = %v", items, page)
 	}
-	if envs[0].ID != "env-1" || envs[0].Name != envProduction || envs[0].Type != "PRODUCTION" {
-		t.Errorf("unexpected first env: %+v", envs[0])
+	if items[0]["type"] != "PRODUCTION" || items[1]["type"] != "BRANCH" || items[2]["isArchived"] != true {
+		t.Errorf("items = %v", items)
 	}
-	if envs[0].CreatedAt == nil || envs[0].CreatedAt.Year() != 2024 {
-		t.Errorf("expected createdAt to be decoded, got %v", envs[0].CreatedAt)
-	}
-	if envs[1].ID != "env-2" || envs[1].Type != "BRANCH" {
-		t.Errorf("unexpected second env: %+v", envs[1])
-	}
-
-	if gotMethod != http.MethodGet {
-		t.Errorf("expected GET, got %s", gotMethod)
-	}
-	if gotQuery != "limit=100" {
-		t.Errorf("expected query limit=100, got %q", gotQuery)
-	}
-	if !strings.HasPrefix(gotAuth, "Bearer ") {
-		t.Errorf("expected Bearer authorization header, got %q", gotAuth)
+	if q := rec.last(t).Query; len(q["limit"]) != 1 || q["limit"][0] != "100" {
+		t.Errorf("query = %v", q)
 	}
 }
 
-func TestEnvList_Table(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/envs": v2Reply(http.StatusOK, envListV2JSON),
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
+func TestEnvList_TableMarksActive(t *testing.T) {
+	srvURL, _ := envMockServer(t, nil)
+	setupCloudState(t, srvURL)
 	state.Output = testOutputTable
-	state.Env = "PRODUCTION"
 
-	got := runCapture(t, NewEnvCmd(), "list")
-
-	for _, want := range []string{"NAME", "TYPE", "ID", "ACTIVE", envProduction, envStaging, "env-1", "env-2", "◀"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("expected table output to contain %q, got:\n%s", want, got)
+	for _, active := range []string{"staging", "env-stg"} {
+		state.Env = active
+		got, err := runCmd(t, NewEnvCmd(), "list")
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	for line := range strings.SplitSeq(got, "\n") {
-		if strings.Contains(line, envStaging) && strings.Contains(line, "◀") {
-			t.Errorf("staging must not be marked active, got: %q", line)
-		}
-	}
-}
-
-func TestEnvList_Pagination(t *testing.T) {
-	var calls int
-	var cursors []string
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/envs": func(w http.ResponseWriter, r *http.Request) {
-			calls++
-			cursors = append(cursors, r.URL.Query().Get("cursor"))
-			w.Header().Set("Content-Type", "application/json")
-			if r.URL.Query().Get("cursor") == "" {
-				_, _ = w.Write([]byte(`{"data":[{"id":"env-1","name":"production","type":"PRODUCTION"}],"page":{"cursor":"c2","hasMore":true,"limit":100}}`))
-				return
+		for _, want := range []string{"NAME", "TYPE", "ID", "ARCHIVED", "ACTIVE", "PRODUCTION", "BRANCH", "TEST"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("table missing %q:\n%s", want, got)
 			}
-			_, _ = w.Write([]byte(`{"data":[{"id":"env-2","name":"staging","type":"BRANCH"},{"id":"env-3","name":"qa","type":"TEST"}],"page":{"cursor":"","hasMore":false,"limit":100}}`))
-		},
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
-
-	got := runCapture(t, NewEnvCmd(), "list")
-
-	var envs []inngest.Environment
-	if err := json.Unmarshal([]byte(got), &envs); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw: %s", err, got)
-	}
-	if len(envs) != 3 {
-		t.Errorf("expected 3 environments across pages, got %d", len(envs))
-	}
-	if calls != 2 {
-		t.Errorf("expected 2 page requests, got %d", calls)
-	}
-	if len(cursors) != 2 || cursors[0] != "" || cursors[1] != "c2" {
-		t.Errorf("expected cursors [\"\" \"c2\"], got %q", cursors)
-	}
-}
-
-func TestEnvList_AuthError(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/envs": v2Reply(http.StatusUnauthorized, v2AuthErrorJSON),
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
-
-	err := runExpectErr(t, NewEnvCmd(), "list")
-	if !strings.Contains(err.Error(), "listing environments") {
-		t.Errorf("expected error about listing environments, got: %v", err)
-	}
-	if !inngest.IsAuthError(err) {
-		t.Errorf("expected an auth (401) API error, got: %v", err)
-	}
-	if !strings.Contains(err.Error(), "authorization header missing") {
-		t.Errorf("expected server message to surface, got: %v", err)
-	}
-}
-
-func TestEnvList_ServerError(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/envs": v2Reply(http.StatusInternalServerError, `{"errors":[{"code":"internal","message":"boom"}]}`),
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
-
-	err := runExpectErr(t, NewEnvCmd(), "list")
-	if !strings.Contains(err.Error(), "boom") {
-		t.Errorf("expected server error message to surface, got: %v", err)
-	}
-	if inngest.IsAuthError(err) {
-		t.Errorf("500 must not be reported as an auth error: %v", err)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// env get
-// ---------------------------------------------------------------------------
-
-func TestEnvGet_ByNameCaseInsensitive(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/envs": v2Reply(http.StatusOK, envListV2JSON),
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
-
-	got := runCapture(t, NewEnvCmd(), "get", "PRODUCTION")
-
-	var env inngest.Environment
-	if err := json.Unmarshal([]byte(got), &env); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw: %s", err, got)
-	}
-	if env.ID != "env-1" || env.Name != envProduction {
-		t.Errorf("expected production env, got %+v", env)
-	}
-}
-
-func TestEnvGet_ByID(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/envs": v2Reply(http.StatusOK, envListV2JSON),
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
-
-	got := runCapture(t, NewEnvCmd(), "get", "env-2")
-
-	var env inngest.Environment
-	if err := json.Unmarshal([]byte(got), &env); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw: %s", err, got)
-	}
-	if env.ID != "env-2" || env.Name != envStaging || env.Type != "BRANCH" {
-		t.Errorf("expected staging env, got %+v", env)
-	}
-}
-
-func TestEnvGet_Text(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/envs": v2Reply(http.StatusOK, envListV2JSON),
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
-	state.Output = testOutputText
-
-	got := runCapture(t, NewEnvCmd(), "get", envProduction)
-
-	for _, want := range []string{
-		"Name:          production",
-		"ID:            env-1",
-		"Type:          PRODUCTION",
-		"Created:       2024-01-01 00:00:00",
-		"Archived:      false",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("expected text output to contain %q, got:\n%s", want, got)
+		}
+		marked := 0
+		for line := range strings.SplitSeq(got, "\n") {
+			if strings.Contains(line, "◀") {
+				marked++
+				if !strings.Contains(line, "Staging") {
+					t.Errorf("state.Env=%s marked the wrong row: %q", active, line)
+				}
+			}
+		}
+		if marked != 1 {
+			t.Errorf("state.Env=%s: %d rows marked active:\n%s", active, marked, got)
 		}
 	}
 }
 
-func TestEnvGet_NotFound(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/envs": v2Reply(http.StatusOK, envListV2JSON),
-	})
-	defer srv.Close()
+func TestEnvList_Error(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{"/v2/envs": jsonStatus(http.StatusUnauthorized, v2Unauthorized)})
 	setupCloudState(t, srv.URL)
 
-	err := runExpectErr(t, NewEnvCmd(), "get", "nope")
-	if !strings.Contains(err.Error(), "getting environment") || !strings.Contains(err.Error(), "not found") {
-		t.Errorf("expected not-found error, got: %v", err)
+	_, err := runCmd(t, NewEnvCmd(), "list")
+	requireExit(t, err, clierr.ExitAuth)
+	requireErrContains(t, err, "listing environments")
+}
+
+func TestEnvGet(t *testing.T) {
+	srvURL, _ := envMockServer(t, nil)
+	setupCloudState(t, srvURL)
+
+	for _, arg := range []string{"env-stg", "staging", "STAGING"} {
+		got, err := runCmd(t, NewEnvCmd(), "get", arg)
+		if err != nil {
+			t.Fatalf("get %s: %v", arg, err)
+		}
+		if obj := decodeObject(t, got); obj["id"] != "env-stg" || obj["name"] != "Staging" {
+			t.Errorf("get %s = %v", arg, obj)
+		}
+	}
+
+	got, err := runCmd(t, NewEnvCmd(), "get", "production")
+	if err != nil || decodeObject(t, got)["type"] != "PRODUCTION" {
+		t.Errorf("a missing type must decode as PRODUCTION: %v %s", err, got)
+	}
+
+	_, err = runCmd(t, NewEnvCmd(), "get", "nope")
+	requireExit(t, err, clierr.ExitNotFound)
+	requireErrContains(t, err, "getting environment")
+	requireErrContains(t, err, `"nope" not found`)
+}
+
+func TestEnvGet_Error(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{"/v2/envs": jsonStatus(http.StatusUnauthorized, v2Unauthorized)})
+	setupCloudState(t, srv.URL)
+
+	_, err := runCmd(t, NewEnvCmd(), "get", "staging")
+	requireExit(t, err, clierr.ExitAuth)
+}
+
+func TestEnvCreate(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{
+		"POST /v2/envs": jsonOK(`{"data":{"id":"env-new","name":"feature-x","type":"BRANCH"}}`),
+	})
+	setupCloudState(t, srv.URL)
+
+	got, err := runCmd(t, NewEnvCmd(), "create", "feature-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj := decodeObject(t, got); obj["id"] != "env-new" || obj["type"] != "BRANCH" {
+		t.Errorf("env = %v", obj)
+	}
+	if body := decodeBody(t, rec.last(t).Body); len(body) != 1 || body["name"] != "feature-x" {
+		t.Errorf("body = %v", body)
+	}
+
+	if _, err := runCmd(t, NewEnvCmd(), "create", "feature-x", "--id", "fx"); err != nil {
+		t.Fatal(err)
+	}
+	if body := decodeBody(t, rec.last(t).Body); len(body) != 2 || body["name"] != "feature-x" || body["id"] != "fx" {
+		t.Errorf("body with --id = %v", body)
 	}
 }
 
-func TestEnvGet_AuthError(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/envs": v2Reply(http.StatusUnauthorized, v2AuthErrorJSON),
+func TestEnvCreate_Error(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"POST /v2/envs": jsonStatus(http.StatusConflict, `{"errors":[{"code":"already_exists","message":"environment exists"}]}`),
 	})
-	defer srv.Close()
 	setupCloudState(t, srv.URL)
 
-	err := runExpectErr(t, NewEnvCmd(), "get", envProduction)
-	if !inngest.IsAuthError(err) {
-		t.Errorf("expected auth error to propagate, got: %v", err)
+	_, err := runCmd(t, NewEnvCmd(), "create", "dup")
+	requireExit(t, err, clierr.ExitConflict)
+	requireErrContains(t, err, "creating environment")
+
+	_, err = runCmd(t, NewEnvCmd(), "create")
+	if err == nil {
+		t.Error("create needs a name")
 	}
 }
 
-func TestEnvGet_RequiresArg(t *testing.T) {
+func TestEnvArchive(t *testing.T) {
+	srvURL, rec := envMockServer(t, map[string]http.HandlerFunc{
+		"PATCH /v2/envs/env-stg": jsonOK(`{"data":{"id":"env-stg","name":"Staging","type":"BRANCH","isArchived":true}}`),
+	})
+	setupCloudState(t, srvURL)
+
+	got, err := runCmd(t, NewEnvCmd(), "archive", "staging", "--yes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj := decodeObject(t, got); obj["isArchived"] != true || obj["id"] != "env-stg" {
+		t.Errorf("env = %v", obj)
+	}
+	last := rec.last(t)
+	if last.Method != http.MethodPatch || last.Path != "/v2/envs/env-stg" || last.Body != `{"isArchived":true}` {
+		t.Errorf("request = %s %s %s", last.Method, last.Path, last.Body)
+	}
+}
+
+func TestEnvArchive_ConfirmationAndDryRun(t *testing.T) {
+	srvURL, rec := envMockServer(t, map[string]http.HandlerFunc{
+		"PATCH /v2/envs/env-stg": jsonOK(`{"data":` + envStagingJSON + `}`),
+	})
+	setupCloudState(t, srvURL)
+
+	got, err := runCmd(t, NewEnvCmd(), "archive", "Staging", "--dry-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj := decodeObject(t, got)
+	req, _ := obj["request"].(map[string]any)
+	if obj["dryRun"] != true || obj["action"] != "archive environment" || req["id"] != "env-stg" || req["name"] != "Staging" {
+		t.Errorf("dry run = %v", obj)
+	}
+
+	setInteractive(t, false)
+	_, err = runCmd(t, NewEnvCmd(), "archive", "staging")
+	requireExit(t, err, clierr.ExitUsage)
+	requireErrContains(t, err, "--yes")
+
+	setInteractive(t, true)
+	setStdin(t, "n\n")
+	_, stderr, err := runCmdStderr(t, NewEnvCmd(), "archive", "staging")
+	requireErrContains(t, err, "aborted")
+	if !strings.Contains(stderr, "Archive environment Staging? [y/N]") {
+		t.Errorf("prompt = %q", stderr)
+	}
+	for _, m := range envMethods(rec) {
+		if !strings.HasPrefix(m, "GET ") {
+			t.Fatalf("dry run / refusal / decline must not archive: %v", envMethods(rec))
+		}
+	}
+
+	setStdin(t, "y\n")
+	if _, _, err := runCmdStderr(t, NewEnvCmd(), "archive", "staging"); err != nil {
+		t.Fatalf("confirmed archive: %v", err)
+	}
+	if last := rec.last(t); last.Method != http.MethodPatch || last.Body != `{"isArchived":true}` {
+		t.Errorf("request = %s %s", last.Method, last.Body)
+	}
+}
+
+func TestEnvArchive_Errors(t *testing.T) {
+	srvURL, _ := envMockServer(t, map[string]http.HandlerFunc{
+		"PATCH /v2/envs/env-stg": jsonStatus(http.StatusBadRequest, `{"errors":[{"code":"invalid_request","message":"cannot archive"}]}`),
+	})
+	setupCloudState(t, srvURL)
+
+	_, err := runCmd(t, NewEnvCmd(), "archive", "nope", "--yes")
+	requireExit(t, err, clierr.ExitNotFound)
+	requireErrContains(t, err, "finding environment")
+
+	_, err = runCmd(t, NewEnvCmd(), "archive", "staging", "--yes")
+	requireExit(t, err, clierr.ExitError)
+	requireErrContains(t, err, "archive environment")
+	requireErrContains(t, err, "cannot archive")
+
+	_, err = runCmd(t, NewEnvCmd(), "unarchive", "staging")
+	requireErrContains(t, err, "unarchive environment")
+}
+
+func TestEnvUnarchive(t *testing.T) {
+	srvURL, rec := envMockServer(t, map[string]http.HandlerFunc{
+		"PATCH /v2/envs/env-old": jsonOK(`{"data":{"id":"env-old","name":"Old","type":"TEST","isArchived":false}}`),
+	})
+	setupCloudState(t, srvURL)
+	setInteractive(t, false) // unarchive never prompts
+
+	got, err := runCmd(t, NewEnvCmd(), "unarchive", "env-old", "--dry-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj := decodeObject(t, got); obj["dryRun"] != true || obj["action"] != "unarchive environment" {
+		t.Errorf("dry run = %v", obj)
+	}
+	if last := rec.last(t); last.Method != http.MethodGet {
+		t.Errorf("dry run must not patch: %v", envMethods(rec))
+	}
+
+	got, err = runCmd(t, NewEnvCmd(), "unarchive", "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj := decodeObject(t, got); obj["isArchived"] != false || obj["id"] != "env-old" {
+		t.Errorf("env = %v", obj)
+	}
+	if last := rec.last(t); last.Method != http.MethodPatch || last.Path != "/v2/envs/env-old" || last.Body != `{"isArchived":false}` {
+		t.Errorf("request = %s %s %s", last.Method, last.Path, last.Body)
+	}
+
+	_, err = runCmd(t, NewEnvCmd(), "unarchive", "old", "--yes")
+	if err != nil {
+		t.Fatalf("unarchive with --yes: %v", err)
+	}
+}
+
+func TestEnvUse_ChecksAndSaves(t *testing.T) {
+	srvURL, rec := envMockServer(t, nil)
+	setupCloudState(t, srvURL)
+
+	got, err := runCmd(t, NewEnvCmd(), "use", "staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj := decodeObject(t, got); obj["status"] != "ok" || obj["activeEnv"] != "Staging" || len(obj) != 2 {
+		t.Errorf("result = %v", obj)
+	}
+	if state.Env != "Staging" || state.Config.ActiveEnv != "Staging" {
+		t.Errorf("state.Env = %q, cfg.ActiveEnv = %q", state.Env, state.Config.ActiveEnv)
+	}
+	if saved := envReadSavedConfig(t); saved.ActiveEnv != "Staging" || saved.SigningKey != testSigningKey {
+		t.Errorf("saved config = %+v", saved)
+	}
+	if len(rec.all()) != 1 || rec.last(t).Path != "/v2/envs" {
+		t.Errorf("requests = %v", envMethods(rec))
+	}
+
+	// Lookup by ID also stores the canonical name.
+	if _, err := runCmd(t, NewEnvCmd(), "use", "env-prod"); err != nil {
+		t.Fatal(err)
+	}
+	if saved := envReadSavedConfig(t); saved.ActiveEnv != "Production" {
+		t.Errorf("saved active env = %q", saved.ActiveEnv)
+	}
+}
+
+func TestEnvUse_UnknownEnvLeavesConfig(t *testing.T) {
+	srvURL, _ := envMockServer(t, nil)
+	setupCloudState(t, srvURL)
+	state.Env = "Staging"
+	state.Config.ActiveEnv = "Staging"
+	if err := state.Config.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	previous := *state.Config
+	_, err := runCmd(t, NewEnvCmd(), "use", "nope")
+	requireExit(t, err, clierr.ExitNotFound)
+	requireErrContains(t, err, "checking environment")
+	if saved := envReadSavedConfig(t); saved != previous || *state.Config != previous || state.Env != previous.ActiveEnv {
+		t.Error("a successful list with no match must leave config and state unchanged")
+	}
+}
+
+func TestEnvUse_NoCheckWithoutCredentialOrInDevMode(t *testing.T) {
+	srv, rec := newMockServer(t, nil)
+
+	setupCloudState(t, srv.URL)
 	state.Config = &config.Config{}
-	state.Output = testOutputJSON
+	got, err := runCmd(t, NewEnvCmd(), "use", "anything")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj := decodeObject(t, got); obj["activeEnv"] != "anything" {
+		t.Errorf("result = %v", obj)
+	}
+	if saved := envReadSavedConfig(t); saved.ActiveEnv != "anything" || state.Env != "anything" {
+		t.Errorf("saved = %q, state.Env = %q", saved.ActiveEnv, state.Env)
+	}
 
-	cmd := NewEnvCmd()
-	cmd.SetArgs([]string{"get"})
-	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetErr(&bytes.Buffer{})
+	setupDevState(t, srv.URL)
+	if _, err := runCmd(t, NewEnvCmd(), "use", "dev-env"); err != nil {
+		t.Fatal(err)
+	}
+	if saved := envReadSavedConfig(t); saved.ActiveEnv != "dev-env" {
+		t.Errorf("saved = %q", saved.ActiveEnv)
+	}
+	if n := len(rec.all()); n != 0 {
+		t.Errorf("no environment lookup expected, got %d requests", n)
+	}
+}
 
-	if err := cmd.Execute(); err == nil {
-		t.Fatal("expected error when no argument is provided to env get")
+func TestEnvUse_WarnsAndSavesWhenListFails(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+		want    string
+		timeout time.Duration
+	}{
+		{"unauthorized", jsonStatus(http.StatusUnauthorized, v2Unauthorized), "API error 401", 0},
+		{"forbidden", jsonStatus(http.StatusForbidden, `{"errors":[{"code":"insufficient_scope","message":"missing scope environments:read:list"}]}`), "missing scope environments:read:list", 0},
+		{"list endpoint returned 404", jsonStatus(http.StatusNotFound, `{"errors":[{"code":"env_not_found","message":"not found"}]}`), "API error 404", 0},
+		{"network error", nil, "request failed", 0},
+		{"timeout", func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }, "context deadline exceeded", 25 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/envs": tc.handler})
+			if tc.handler == nil {
+				srv.Close()
+			}
+			setupCloudState(t, srv.URL)
+			state.Config.APIKey = "test-scoped-api-key"
+			if tc.timeout > 0 {
+				state.Timeout = tc.timeout
+			}
+
+			var stderr bytes.Buffer
+			cmd := NewEnvCmd()
+			cmd.SetArgs([]string{"use", "staging"})
+			cmd.SetErr(&stderr)
+			stdout := captureStdout(t, func() {
+				if err := cmd.Execute(); err != nil {
+					t.Error(err)
+				}
+			})
+			if got := stderr.String(); !strings.HasPrefix(got, "Warning: could not verify environment staging: ") || !strings.Contains(got, tc.want) {
+				t.Errorf("stderr = %q, want verification warning containing %q", got, tc.want)
+			}
+			if obj := decodeObject(t, stdout); obj["status"] != "ok" || obj["activeEnv"] != "staging" {
+				t.Errorf("result = %v", obj)
+			}
+			if saved := envReadSavedConfig(t); saved.ActiveEnv != "staging" || saved.APIKey != state.Config.APIKey || state.Env != "staging" {
+				t.Errorf("environment not saved: saved %q, state %q; API key preserved: %t", saved.ActiveEnv, state.Env, saved.APIKey == state.Config.APIKey)
+			}
+		})
+	}
+}
+
+func TestEnvUse_Errors(t *testing.T) {
+	setupCloudState(t, "")
+
+	// A config path whose parent is a regular file cannot be written.
+	blocker := t.TempDir() + "/not-a-dir"
+	writeFile(t, blocker, "x")
+	t.Setenv("INNGEST_CLI_CONFIG", blocker+"/cli.json")
+	config.ResetForTest()
+	state.Config = &config.Config{ActiveEnv: "production"}
+	_, err := runCmd(t, NewEnvCmd(), "use", "staging")
+	requireErrContains(t, err, "saving config")
+	if state.Env == "staging" || state.Config.ActiveEnv != "production" {
+		t.Errorf("a failed save must change nothing: env=%q config=%q", state.Env, state.Config.ActiveEnv)
+	}
+
+	_, err = runCmd(t, NewEnvCmd(), "use")
+	if err == nil {
+		t.Error("use needs a name")
 	}
 }

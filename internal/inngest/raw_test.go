@@ -2,6 +2,7 @@ package inngest
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +34,36 @@ func TestRawRequest(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusAccepted || string(resp.Body) != `{"data": {"ok": true}}` {
 		t.Errorf("resp = %d %s", resp.StatusCode, resp.Body)
+	}
+}
+
+func TestRawRequest_SelectsCredentialByVersion(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		auth string
+	}{
+		{"/v1/cancellations", "Bearer " + bearerToken(testSigningKey)},
+		{"/v2/runs", testBearerAPIKey},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requireRequest(t, r, http.MethodGet, tc.path, tc.auth)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+			c := NewClient(ClientOptions{APIBaseURL: srv.URL, SigningKey: testAPIKey, V1SigningKey: testSigningKey})
+			if _, err := c.RawRequest(context.Background(), http.MethodGet, tc.path, nil); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestRawRequest_V1RequiresSigningKey(t *testing.T) {
+	c := newCloudClient(newUnusedServer(t))
+	resp, err := c.RawRequest(context.Background(), http.MethodGet, "/v1/cancellations", nil)
+	if resp != nil || !errors.Is(err, ErrV1NeedsSigningKey) {
+		t.Fatalf("RawRequest = (%+v, %v), want ErrV1NeedsSigningKey", resp, err)
 	}
 }
 

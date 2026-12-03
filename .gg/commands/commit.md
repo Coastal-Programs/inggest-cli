@@ -31,13 +31,15 @@ Run this whole process end-to-end **without asking the user to confirm** any
 of the following — the decisions below are already made:
 
 - Whether to commit, bump, tag, and push — yes, always, once checks pass.
-- The version number — computed mechanically (see Step 5), never a judgement call.
+- The version number for a routine patch release — computed mechanically (see Step 5).
 - Which files to stage — the changed files relevant to the work.
 
 Only stop and ask the user when:
 
 - A pre-flight check (`go vet`, `go test -race`) fails and the fix is non-obvious.
 - The working tree is not on `main`, or has unrelated uncommitted changes.
+- The changelog flags a major or breaking release, or the next version does not
+  sort above the current one (see Step 5).
 - A genuine prerequisite is missing that only the user can supply (e.g. the
   `NPM_TOKEN` secret needs rotating). Surface it as a blocker, do not guess.
 
@@ -117,30 +119,33 @@ git push
 
 **All 6 `package.json` files must carry the same version. Missing one causes install failures.**
 
-Read current version:
-
-```bash
-grep '"version"' package.json | head -1
-```
-
-**Versioning scheme (fixed — no judgement, no asking):**
-
-- Keep the current `MAJOR.MINOR` prefix exactly as it is and increment the
-  last number by 1. After `0.3.0` comes `0.3.1`, then `0.3.2`, and so on.
-- There is **no** patch/minor/major decision. Just increment the last number.
-- Never hardcode the prefix. It was pinned to `0.2` here once, which computed
-  `0.2.1` while the package was already on `0.3.0` — a downgrade that would
-  have moved npm's `latest` tag backwards. Derive the prefix from the file.
-- The new version must sort **above** the current one. If it does not, stop
-  and ask rather than publishing: npm versions can never be reused.
-
-Compute `NEXT_VERSION` from the current version, preserving its prefix:
+Read the current version into `CURRENT`:
 
 ```bash
 CURRENT=$(grep '"version"' package.json | head -1 | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/')
+```
+
+Before computing `NEXT_VERSION`, check `CHANGELOG.md`. If `## [Unreleased]`
+mentions a MAJOR bump or a breaking release, **stop and ask the user which
+version to publish** rather than auto-incrementing. Use the confirmed version
+as `NEXT_VERSION`; breaking flag or output changes require a higher major
+version (see `.claude/rules/release.md`).
+
+Otherwise, compute `NEXT_VERSION` by incrementing only the patch number
+(e.g. `0.3.1` → `0.3.2`). Derive the `MAJOR.MINOR` prefix from the current
+version; hardcoding it can produce a downgrade.
+
+```bash
 PREFIX="${CURRENT%.*}"   # e.g. 0.3
-N="${CURRENT##*.}"      # e.g. 0
+N="${CURRENT##*.}"      # e.g. 1
 NEXT_VERSION="${PREFIX}.$((N + 1))"
+```
+
+In either case, the new version must be **greater** than the current version
+in SemVer order. If it is not, stop and ask rather than publishing: npm
+versions can never be reused. Once the version is set and validated:
+
+```bash
 echo "Bumping ${CURRENT} -> ${NEXT_VERSION}"
 ./scripts/bump-version.sh "${NEXT_VERSION}"
 ```
@@ -163,7 +168,12 @@ grep '"version"' package.json npm/*/package.json
 
 ## Step 6 — Update CHANGELOG.md
 
-Add a new section at the top (below `# Changelog`):
+If `## [Unreleased]` exists, rename that heading to `## [X.Y.Z] - YYYY-MM-DD`
+using `NEXT_VERSION` and the release date. Merge any new bullets into that
+section, preserving the existing notes and migration guidance. Do not add a
+separate version section.
+
+If there is no `## [Unreleased]`, add a new section at the top (below `# Changelog`):
 
 ```markdown
 ## [X.Y.Z] - YYYY-MM-DD
@@ -172,7 +182,12 @@ Add a new section at the top (below `# Changelog`):
 - Description of changes
 ```
 
-The CI release workflow (`release.yml`) extracts this section as GitHub Release notes — the heading format `## [X.Y.Z]` must match exactly.
+The CI release workflow (`release.yml`) extracts only the matching version
+section for the GitHub Release notes, stopping at the next `## [` heading.
+
+If the major or minor version changes, update the **Supported Versions**
+table in `SECURITY.md` to reflect the new current release series and which
+older series are still supported.
 
 ---
 
@@ -182,6 +197,7 @@ The CI release workflow (`release.yml`) extracts this section as GitHub Release 
 git add package.json npm/darwin-arm64/package.json npm/darwin-x64/package.json \
         npm/linux-arm64/package.json npm/linux-x64/package.json npm/windows-x64/package.json \
         CHANGELOG.md
+# If Step 6 updated the support table, also run: git add SECURITY.md
 git commit -m "chore: release v${NEXT_VERSION}"
 git tag -a "v${NEXT_VERSION}" -m "Release v${NEXT_VERSION}"
 git push --follow-tags

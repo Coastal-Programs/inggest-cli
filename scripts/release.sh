@@ -23,7 +23,7 @@ VERSION_NUM="${RAW_VERSION#v}"          # bare semver, e.g. 0.2.23
 
 # Validate semver-ish (digits + dots, optional pre-release) — same regex as
 # scripts/bump-version.sh, so a malformed tag can't be embedded in a binary.
-if ! echo "${VERSION_NUM}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]'; then
+if ! echo "${VERSION_NUM}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
   echo "Error: version must be semver (e.g. 1.2.3), got '${RAW_VERSION}'" >&2
   exit 1
 fi

@@ -95,47 +95,6 @@ func TestNewClient(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// TestGraphqlURL
-// ---------------------------------------------------------------------------
-
-func TestGraphqlURL(t *testing.T) {
-	t.Run("default", func(t *testing.T) {
-		c := NewClient(ClientOptions{})
-		want := defaultAPIBaseURL + "/gql"
-		if got := c.graphqlURL(); got != want {
-			t.Errorf("graphqlURL() = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("custom base URL", func(t *testing.T) {
-		c := NewClient(ClientOptions{APIBaseURL: "https://custom.api.io"})
-		want := "https://custom.api.io/gql"
-		if got := c.graphqlURL(); got != want {
-			t.Errorf("graphqlURL() = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("dev mode uses dev server URL", func(t *testing.T) {
-		c := NewClient(ClientOptions{DevMode: true})
-		want := defaultDevServerURL + "/v0/gql"
-		if got := c.graphqlURL(); got != want {
-			t.Errorf("graphqlURL() = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("dev mode with custom dev server URL", func(t *testing.T) {
-		c := NewClient(ClientOptions{
-			DevMode:      true,
-			DevServerURL: "http://mydev:1234",
-		})
-		want := "http://mydev:1234/v0/gql"
-		if got := c.graphqlURL(); got != want {
-			t.Errorf("graphqlURL() = %q, want %q", got, want)
-		}
-	})
-}
-
-// ---------------------------------------------------------------------------
 // TestRestURL
 // ---------------------------------------------------------------------------
 
@@ -191,7 +150,7 @@ func TestEventURL(t *testing.T) {
 			DevMode:  true,
 			EventKey: "test-key",
 		})
-		want := defaultDevServerURL + "/e/test-key"
+		want := defaultDevServerURL + "/e/test"
 		if got := c.eventURL(); got != want {
 			t.Errorf("eventURL() = %q, want %q", got, want)
 		}
@@ -203,7 +162,7 @@ func TestEventURL(t *testing.T) {
 			DevServerURL: "http://dev:5555/",
 			EventKey:     "key-abc",
 		})
-		want := "http://dev:5555/e/key-abc"
+		want := "http://dev:5555/e/test"
 		if got := c.eventURL(); got != want {
 			t.Errorf("eventURL() = %q, want %q", got, want)
 		}
@@ -305,19 +264,12 @@ func TestDoRetry429Exhausted(t *testing.T) {
 	}
 
 	resp, err := c.do(req)
-	if err != nil {
-		t.Fatalf("do() error: %v", err)
+	if resp != nil {
+		_ = resp.Body.Close()
 	}
-	if resp != nil && resp.Body != nil {
-		defer resp.Body.Close()
-	}
-
-	// The last attempt's response is returned — should be 429.
-	if resp == nil {
-		t.Fatal("expected non-nil response after retry exhaustion")
-	}
-	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusTooManyRequests)
+	apiErr, ok := AsAPIError(err)
+	if !ok || apiErr.StatusCode != http.StatusTooManyRequests || apiErr.Code != "rate_limited" {
+		t.Fatalf("err = %v, want 429 rate_limited APIError", err)
 	}
 
 	got := calls.Load()
@@ -379,7 +331,7 @@ func TestDoNoRetryOn500(t *testing.T) {
 	c := NewClient(ClientOptions{APIBaseURL: srv.URL})
 	c.httpClient = srv.Client()
 
-	req, err := http.NewRequest(http.MethodGet, srv.URL+"/test", nil)
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/test", nil)
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
@@ -946,6 +898,7 @@ func TestDoWithRetry_EmptyRetryAfter(t *testing.T) {
 	// Empty Retry-After means the default backoff is used (attempt+1 seconds).
 	// To avoid slow tests, we test this with a short timeout — the first
 	// attempt's default wait is 1s, so we allow up to 3s total.
+	withBackoff(t, 50*time.Millisecond)
 	var calls atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
@@ -979,8 +932,8 @@ func TestDoWithRetry_EmptyRetryAfter(t *testing.T) {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
 	}
 	// Default backoff for attempt 0 is 1s. Verify we actually waited.
-	if elapsed < 900*time.Millisecond {
-		t.Errorf("elapsed = %v, expected at least ~1s default backoff", elapsed)
+	if elapsed < 45*time.Millisecond {
+		t.Errorf("elapsed = %v, expected the default backoff", elapsed)
 	}
 	if got := calls.Load(); got != 2 {
 		t.Errorf("server received %d requests, want 2", got)
@@ -993,6 +946,7 @@ func TestDoWithRetry_EmptyRetryAfter(t *testing.T) {
 
 func TestDoWithRetry_UnparseableRetryAfter(t *testing.T) {
 	// Unparseable Retry-After falls through to default backoff.
+	withBackoff(t, 50*time.Millisecond)
 	var calls atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
@@ -1026,8 +980,8 @@ func TestDoWithRetry_UnparseableRetryAfter(t *testing.T) {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
 	}
 	// Default backoff for attempt 0 is 1s.
-	if elapsed < 900*time.Millisecond {
-		t.Errorf("elapsed = %v, expected at least ~1s default backoff", elapsed)
+	if elapsed < 45*time.Millisecond {
+		t.Errorf("elapsed = %v, expected the default backoff", elapsed)
 	}
 	if got := calls.Load(); got != 2 {
 		t.Errorf("server received %d requests, want 2", got)

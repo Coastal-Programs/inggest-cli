@@ -2,1057 +2,626 @@ package commands
 
 import (
 	"bytes"
-	"encoding/json"
-	"fmt"
+	"context"
+	"errors"
 	"net/http"
-	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
+	"golang.org/x/term"
+
+	"github.com/Coastal-Programs/inggest-cli/internal/cli/clierr"
 	"github.com/Coastal-Programs/inggest-cli/internal/cli/state"
 	"github.com/Coastal-Programs/inggest-cli/internal/common/config"
 )
 
 const (
-	testOutputJSON             = "json"
-	testSourceEnvSigningKey    = "env (INNGEST_SIGNING_KEY)"
-	testSourceConfigEnvAlsoSet = "config (env var also set)"
-	testNotConfigured          = "not configured"
-	testSourceEnvEventKey      = "env (INNGEST_EVENT_KEY)"
-	testSourceConfig           = "config"
+	authAPIKey      = "ak-config-12345678"
+	authEnvAPIKey   = "ak-env-1234567890"
+	authEventKey    = "evt-config-key-1"
+	authFallbackKey = "signkey-test-ffee"
+	authEventPrompt = "Enter event key (optional, press Enter to skip): "
+	authSignPrompt  = "Enter signing key: "
+	authNotConfig   = "not configured"
+	authAccountBody = `{"data":{"id":"acct-1","email":"a@example.com"}}`
 )
 
-func TestAuthCmdHasSubcommands(t *testing.T) {
-	cmd := NewAuthCmd()
-
-	want := map[string]bool{
-		"login":  false,
-		"logout": false,
-		"status": false,
-	}
-
-	for _, sub := range cmd.Commands() {
-		name := sub.Name()
-		if _, ok := want[name]; ok {
-			want[name] = true
-		}
-	}
-
-	for name, found := range want {
-		if !found {
-			t.Errorf("auth command missing subcommand %q", name)
-		}
-	}
+// authSetup prepares login/logout tests: an empty config saved to a temp file,
+// no credential env vars and no terminal.
+func authSetup(t *testing.T) {
+	t.Helper()
+	setupCloudState(t, "http://127.0.0.1:1")
+	state.Config = &config.Config{}
+	setInteractive(t, false)
 }
 
-func TestAuthLoginInvalidKey(t *testing.T) {
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"login", "--signing-key", "bad-key"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	err := cmd.Execute()
-	if err == nil {
-		t.Fatal("expected error for invalid signing key")
+// authStubSecrets replaces readSecretFn with fn and records every prompt.
+func authStubSecrets(t *testing.T, fn func(prompt string) (string, error)) *[]string {
+	t.Helper()
+	var prompts []string
+	old := readSecretFn
+	readSecretFn = func(prompt string) (string, error) {
+		prompts = append(prompts, prompt)
+		return fn(prompt)
 	}
-	if !strings.Contains(err.Error(), "signkey-") {
-		t.Errorf("expected error about signkey- prefix, got: %v", err)
-	}
+	t.Cleanup(func() { readSecretFn = old })
+	return &prompts
 }
 
-func TestAuthLoginNoKey(t *testing.T) {
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
-
-	// Clear env var so the command can't pick it up from environment.
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"login"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	// Running in tests is non-interactive (stdin is not a terminal),
-	// so the command should error asking for a signing key.
-	err := cmd.Execute()
-	if err == nil {
-		t.Fatal("expected error when no signing key is provided in non-interactive mode")
-	}
-	if !strings.Contains(err.Error(), "signing key required") {
-		t.Errorf("expected error about signing key required, got: %v", err)
-	}
+// authNoPrompt fails the test if a secret prompt is shown.
+func authNoPrompt(t *testing.T) {
+	t.Helper()
+	authStubSecrets(t, func(prompt string) (string, error) {
+		t.Errorf("unexpected prompt %q", prompt)
+		return "", nil
+	})
 }
 
-func TestAuthLoginWithSigningKey(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"login", "--signing-key", "signkey-test-abc123"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	err := cmd.Execute()
+// authSaved loads the config file the command wrote.
+func authSaved(t *testing.T) *config.Config {
+	t.Helper()
+	cfg, err := config.Load()
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("loading saved config: %v", err)
 	}
+	return cfg
+}
 
-	if state.Config.SigningKey != "signkey-test-abc123" {
-		t.Errorf("expected signing key %q, got %q", "signkey-test-abc123", state.Config.SigningKey)
+// authBreakConfigPath points config saves under a regular file so MkdirAll fails.
+func authBreakConfigPath(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	writeFile(t, dir+"/file", "")
+	t.Setenv("INNGEST_CLI_CONFIG", dir+"/file/cli.json")
+	config.ResetForTest()
+}
+
+// authRequireNoFile fails if the config file was written.
+func authRequireNoFile(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(os.Getenv("INNGEST_CLI_CONFIG")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("config file should not have been written (stat err: %v)", err)
 	}
+}
 
-	// Verify config was persisted to disk.
-	data, err := os.ReadFile(cfgPath)
+// authLogin runs "auth login" and decodes its output.
+func authLogin(t *testing.T, args ...string) map[string]any {
+	t.Helper()
+	got, err := runCmd(t, NewAuthCmd(), append([]string{"login"}, args...)...)
 	if err != nil {
-		t.Fatalf("reading saved config: %v", err)
+		t.Fatalf("login %v: %v", args, err)
 	}
-	if !strings.Contains(string(data), "signkey-test-abc123") {
-		t.Errorf("saved config does not contain signing key, got: %s", data)
+	return decodeObject(t, got)
+}
+
+// authStatus runs "auth status" and decodes its output.
+func authStatus(t *testing.T) (map[string]any, error) {
+	t.Helper()
+	got, err := runCmd(t, NewAuthCmd(), "status")
+	return decodeObject(t, got), err
+}
+
+func TestAuthCmd_SubcommandsAndHelp(t *testing.T) {
+	cmd := NewAuthCmd()
+	for _, name := range []string{"login", "logout", "status"} {
+		if sub, _, err := cmd.Find([]string{name}); err != nil || sub.Name() != name {
+			t.Errorf("expected subcommand %q", name)
+		}
+	}
+	if _, err := runCmd(t, NewAuthCmd()); err != nil {
+		t.Errorf("bare group should print help: %v", err)
 	}
 }
 
-func TestAuthLoginWithEventKey(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
+func TestAuthLogin_SigningKeyFlag(t *testing.T) {
+	authSetup(t)
+	authNoPrompt(t)
 
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"login", "--signing-key", "signkey-test-abc123", "--event-key", "evt-key-xyz"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	err := cmd.Execute()
+	got, err := runCmd(t, NewAuthCmd(), "login", "--signing-key", "  "+testSigningKey+"  ")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-
-	if state.Config.SigningKey != "signkey-test-abc123" {
-		t.Errorf("expected signing key %q, got %q", "signkey-test-abc123", state.Config.SigningKey)
+	if strings.Contains(got, testSigningKey) {
+		t.Errorf("output leaks the signing key: %s", got)
 	}
-	if state.Config.EventKey != "evt-key-xyz" {
-		t.Errorf("expected event key %q, got %q", "evt-key-xyz", state.Config.EventKey)
+	obj := decodeObject(t, got)
+	want := map[string]any{"status": "authenticated", "signingKey": config.Redact(testSigningKey)}
+	if len(obj) != len(want) || obj["status"] != want["status"] || obj["signingKey"] != want["signingKey"] {
+		t.Errorf("output = %v, want %v", obj, want)
 	}
-}
-
-func TestAuthLogout(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-
-	state.Config = &config.Config{
-		SigningKey: "signkey-test-abc123",
-		EventKey:   "evt-key-xyz",
-	}
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"logout"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	err := cmd.Execute()
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if state.Config.SigningKey != "" {
-		t.Errorf("expected signing key to be cleared, got %q", state.Config.SigningKey)
-	}
-	if state.Config.EventKey != "" {
-		t.Errorf("expected event key to be cleared, got %q", state.Config.EventKey)
+	if saved := authSaved(t); saved.SigningKey != testSigningKey || saved.APIKey != "" || saved.EventKey != "" {
+		t.Errorf("saved = %+v", saved)
 	}
 }
 
-func TestAuthLoginKeyFromEnv(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	t.Setenv("INNGEST_SIGNING_KEY", "signkey-test-aabb9900")
+func TestAuthLogin_SigningKeyFromEnv(t *testing.T) {
+	authSetup(t)
+	authNoPrompt(t)
+	t.Setenv("INNGEST_SIGNING_KEY", "signkey-prod-aabb")
 
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	// No --signing-key flag; the command should fall back to the env var.
-	cmd.SetArgs([]string{"login"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	err := cmd.Execute()
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	obj := authLogin(t)
+	if obj["signingKey"] != config.Redact("signkey-prod-aabb") {
+		t.Errorf("output = %v", obj)
 	}
-
-	if state.Config.SigningKey != "signkey-test-aabb9900" {
-		t.Errorf("expected signing key %q from env, got %q", "signkey-test-aabb9900", state.Config.SigningKey)
+	if authSaved(t).SigningKey != "signkey-prod-aabb" {
+		t.Errorf("env signing key not saved: %+v", authSaved(t))
 	}
 }
 
-// newAuthCheckMockServer creates a mock HTTP server that handles the AuthCheck GraphQL query.
-// If success is true, it returns a valid response; otherwise it returns an error response.
-// newAuthCheckMockServer stubs the authenticated v2 call auth status uses to
-// validate the credential (GET /v2/envs).
-func newAuthCheckMockServer(success bool) *httptest.Server {
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v2/envs" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		if r.Header.Get("Authorization") == "" {
-			jsonStatus(http.StatusUnauthorized, v2Unauthorized)(w, r)
-			return
-		}
-		if success {
-			jsonOK(`{"data":[{"id":"env-1","name":"production","type":"PRODUCTION"}]}`)(w, r)
-			return
-		}
-		jsonStatus(http.StatusUnauthorized, v2Unauthorized)(w, r)
-	}))
+func TestAuthLogin_RawHexSigningKey(t *testing.T) {
+	authSetup(t)
+	authLogin(t, "--signing-key", "ABCDEF0123456789")
+	if authSaved(t).SigningKey != "ABCDEF0123456789" {
+		t.Errorf("saved = %+v", authSaved(t))
+	}
 }
 
-func TestAuthStatus_WithSigningKey(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	config.ResetForTest()
+func TestAuthLogin_APIKeyFlagMakesSigningKeyOptional(t *testing.T) {
+	authSetup(t)
+	authNoPrompt(t)
 
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
+	obj := authLogin(t, "--api-key", " "+authAPIKey+" ")
+	if len(obj) != 2 || obj["status"] != "authenticated" || obj["apiKey"] != config.Redact(authAPIKey) {
+		t.Errorf("output = %v", obj)
+	}
+	if saved := authSaved(t); saved.APIKey != authAPIKey || saved.SigningKey != "" {
+		t.Errorf("saved = %+v", saved)
+	}
+}
 
-	srv := newAuthCheckMockServer(true)
-	defer srv.Close()
+func TestAuthLogin_APIKeyFromEnv(t *testing.T) {
+	authSetup(t)
+	authNoPrompt(t)
+	t.Setenv("INNGEST_API_KEY", "  "+authEnvAPIKey+"\n")
 
-	state.Config = &config.Config{SigningKey: "signkey-test-abc123"}
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.Env = ""
-	state.Output = testOutputJSON
+	obj := authLogin(t)
+	if obj["apiKey"] != config.Redact(authEnvAPIKey) || obj["signingKey"] != nil {
+		t.Errorf("output = %v", obj)
+	}
+	if authSaved(t).APIKey != authEnvAPIKey {
+		t.Errorf("saved = %+v", authSaved(t))
+	}
+}
 
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"status"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
+func TestAuthLogin_APIKeyWithSigningKey(t *testing.T) {
+	authSetup(t)
 
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
+	_, err := runCmd(t, NewAuthCmd(), "login", "--api-key", authAPIKey, "--signing-key", "bad-key")
+	requireErrContains(t, err, "signkey-")
+	requireErrContains(t, err, "invalid signing key")
+	authRequireNoFile(t)
+
+	obj := authLogin(t, "--api-key", authAPIKey, "--signing-key", testSigningKey)
+	if obj["apiKey"] != config.Redact(authAPIKey) || obj["signingKey"] != config.Redact(testSigningKey) {
+		t.Errorf("output = %v", obj)
+	}
+	if saved := authSaved(t); saved.APIKey != authAPIKey || saved.SigningKey != testSigningKey {
+		t.Errorf("saved = %+v", saved)
+	}
+}
+
+func TestAuthLogin_MissingSigningKeyNonInteractive(t *testing.T) {
+	authSetup(t)
+	authNoPrompt(t)
+
+	_, err := runCmd(t, NewAuthCmd(), "login")
+	requireExit(t, err, clierr.ExitUsage)
+	requireErrContains(t, err, "signing key required")
+	authRequireNoFile(t)
+}
+
+func TestAuthLogin_InvalidSigningKey(t *testing.T) {
+	authSetup(t)
+	for key, want := range map[string]string{
+		"bad-key":          "signkey-",
+		"signkey-test-abc": "even length",
+		"signkey-test":     "signkey-{env}-{hex}",
+		"   ":              "cannot be empty",
+	} {
+		_, err := runCmd(t, NewAuthCmd(), "login", "--signing-key", key)
+		requireExit(t, err, clierr.ExitUsage)
+		requireErrContains(t, err, "invalid signing key")
+		requireErrContains(t, err, want)
+	}
+	authRequireNoFile(t)
+}
+
+func TestAuthLogin_InteractivePrompts(t *testing.T) {
+	authSetup(t)
+	setInteractive(t, true)
+	prompts := authStubSecrets(t, func(prompt string) (string, error) {
+		if prompt == authSignPrompt {
+			return "  signkey-test-1a2b  ", nil
 		}
+		return "  evt-interactive-key  ", nil
 	})
 
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
+	obj := authLogin(t)
+	if strings.Join(*prompts, "|") != authSignPrompt+"|"+authEventPrompt {
+		t.Errorf("prompts = %q", *prompts)
 	}
-
-	if auth, ok := result["authenticated"].(bool); !ok || !auth {
-		t.Errorf("expected authenticated=true, got %v", result["authenticated"])
+	if obj["signingKey"] != config.Redact("signkey-test-1a2b") || obj["eventKey"] != config.Redact("evt-interactive-key") {
+		t.Errorf("output = %v", obj)
 	}
-	if v, ok := result["api_validation"].(string); !ok || v != "ok" {
-		t.Errorf("expected api_validation=%q, got %v", "ok", result["api_validation"])
-	}
-}
-
-func TestAuthStatus_NotConfigured(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	config.ResetForTest()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{}
-	state.APIBaseURL = ""
-	state.DevServer = ""
-	state.Env = ""
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"status"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
-	}
-
-	if auth, ok := result["authenticated"].(bool); !ok || auth {
-		t.Errorf("expected authenticated=false, got %v", result["authenticated"])
+	if saved := authSaved(t); saved.SigningKey != "signkey-test-1a2b" || saved.EventKey != "evt-interactive-key" {
+		t.Errorf("saved = %+v", saved)
 	}
 }
 
-func TestAuthStatus_APIValidationFailed(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	config.ResetForTest()
+func TestAuthLogin_InteractiveSigningKeyErrors(t *testing.T) {
+	authSetup(t)
+	setInteractive(t, true)
 
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
+	authStubSecrets(t, func(string) (string, error) { return "", errors.New("terminal gone") })
+	_, err := runCmd(t, NewAuthCmd(), "login")
+	requireErrContains(t, err, "terminal gone")
 
-	srv := newAuthCheckMockServer(false)
-	defer srv.Close()
+	authStubSecrets(t, func(string) (string, error) { return "zz", nil })
+	_, err = runCmd(t, NewAuthCmd(), "login")
+	requireErrContains(t, err, "invalid signing key")
+	authRequireNoFile(t)
+}
 
-	state.Config = &config.Config{SigningKey: "signkey-test-abc123"}
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.Env = ""
-	state.Output = testOutputJSON
+func TestAuthLogin_InteractiveEventKeyOptional(t *testing.T) {
+	authSetup(t)
+	setInteractive(t, true)
 
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"status"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
+	prompts := authStubSecrets(t, func(string) (string, error) { return "", nil })
+	obj := authLogin(t, "--signing-key", testSigningKey)
+	if len(*prompts) != 1 || (*prompts)[0] != authEventPrompt {
+		t.Errorf("prompts = %q", *prompts)
+	}
+	if _, ok := obj["eventKey"]; ok {
+		t.Errorf("skipped event key must not be reported: %v", obj)
 	}
 
-	if v, ok := result["api_validation"].(string); !ok || v != "failed" {
-		t.Errorf("expected api_validation=%q, got %v", "failed", result["api_validation"])
+	// A failed optional prompt is ignored.
+	authStubSecrets(t, func(string) (string, error) { return "", errors.New("no tty") })
+	if obj := authLogin(t, "--api-key", authAPIKey); obj["eventKey"] != nil {
+		t.Errorf("output = %v", obj)
+	}
+	if saved := authSaved(t); saved.EventKey != "" || saved.APIKey != authAPIKey || saved.SigningKey != testSigningKey {
+		t.Errorf("saved = %+v", saved)
 	}
 }
 
-func TestAuthStatus_SigningKeyFromEnv(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	config.ResetForTest()
+func TestAuthLogin_EventKeyFlagAndEnv(t *testing.T) {
+	authSetup(t)
+	setInteractive(t, true)
+	authNoPrompt(t)
 
-	t.Setenv("INNGEST_SIGNING_KEY", "signkey-test-eee12300")
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	srv := newAuthCheckMockServer(true)
-	defer srv.Close()
-
-	state.Config = &config.Config{} // No signing key in config
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.Env = ""
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"status"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
+	obj := authLogin(t, "--signing-key", testSigningKey, "--event-key", " evt-flag-key-1 ")
+	if obj["eventKey"] != config.Redact("evt-flag-key-1") || authSaved(t).EventKey != "evt-flag-key-1" {
+		t.Errorf("flag: output = %v saved = %+v", obj, authSaved(t))
 	}
 
-	if v, ok := result["signing_key_source"].(string); !ok || v != testSourceEnvSigningKey {
-		t.Errorf("expected signing_key_source=%q, got %v", testSourceEnvSigningKey, result["signing_key_source"])
+	t.Setenv("INNGEST_EVENT_KEY", "evt-env-key-22")
+	obj = authLogin(t, "--signing-key", testSigningKey)
+	if obj["eventKey"] != config.Redact("evt-env-key-22") || authSaved(t).EventKey != "evt-env-key-22" {
+		t.Errorf("env: output = %v saved = %+v", obj, authSaved(t))
+	}
+
+	authLogin(t, "--signing-key", testSigningKey, "--event-key", "evt-flag-wins-3")
+	if authSaved(t).EventKey != "evt-flag-wins-3" {
+		t.Errorf("flag must win over env: %+v", authSaved(t))
 	}
 }
 
-func TestAuthStatus_SigningKeyFromBoth(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	config.ResetForTest()
+func TestAuthLogin_SigningKeyFallback(t *testing.T) {
+	authSetup(t)
 
-	t.Setenv("INNGEST_SIGNING_KEY", "signkey-test-aabb0011")
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	srv := newAuthCheckMockServer(true)
-	defer srv.Close()
-
-	state.Config = &config.Config{SigningKey: "signkey-test-ccbb0022"}
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.Env = ""
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"status"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
+	obj := authLogin(t, "--signing-key", testSigningKey, "--signing-key-fallback", " "+authFallbackKey+" ")
+	if obj["signingKeyFallback"] != config.Redact(authFallbackKey) || authSaved(t).SigningKeyFallback != authFallbackKey {
+		t.Errorf("flag: output = %v saved = %+v", obj, authSaved(t))
 	}
 
-	if v, ok := result["signing_key_source"].(string); !ok || v != testSourceConfigEnvAlsoSet {
-		t.Errorf("expected signing_key_source=%q, got %v", testSourceConfigEnvAlsoSet, result["signing_key_source"])
-	}
-}
-
-func TestValidateSigningKey(t *testing.T) {
-	tests := []struct {
-		name    string
-		key     string
-		wantErr bool
-	}{
-		{name: "empty string", key: "", wantErr: true},
-		{name: "cloud format test", key: "signkey-test-abcd", wantErr: false},
-		{name: "cloud format prod", key: "signkey-prod-abcdef12", wantErr: false},
-		{name: "valid hex even length", key: "abcdef0123456789", wantErr: false},
-		{name: "odd length hex", key: "abc", wantErr: true},
-		{name: "invalid hex even length", key: "not-hex-string!!", wantErr: true},
+	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "signkey-test-0099")
+	authLogin(t, "--api-key", authAPIKey)
+	if authSaved(t).SigningKeyFallback != "signkey-test-0099" {
+		t.Errorf("env fallback not saved: %+v", authSaved(t))
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := validateSigningKey(tt.key)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("validateSigningKey(%q) error = %v, wantErr %v", tt.key, err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func TestAuthStatus_FallbackFromConfig(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	config.ResetForTest()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	srv := newAuthCheckMockServer(true)
-	defer srv.Close()
-
-	state.Config = &config.Config{
-		SigningKey:         "signkey-test-aabb1122",
-		SigningKeyFallback: "signkey-test-ffaabb00",
-	}
-	state.APIBaseURL = srv.URL
-	state.DevServer = srv.URL
-	state.Env = ""
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"status"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
-	}
-
-	if v, ok := result["signing_key_fallback"].(string); !ok || v == testNotConfigured {
-		t.Errorf("expected signing_key_fallback to not be %q, got %v", testNotConfigured, result["signing_key_fallback"])
-	}
-}
-
-func TestAuthStatus_EventKeyFromEnv(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	config.ResetForTest()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "")
-	t.Setenv("INNGEST_EVENT_KEY", "evt-key-from-env")
-
-	state.Config = &config.Config{} // No event key in config
-	state.APIBaseURL = ""
-	state.DevServer = ""
-	state.Env = ""
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"status"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
-	}
-
-	if v, ok := result["event_key_source"].(string); !ok || v != testSourceEnvEventKey {
-		t.Errorf("expected event_key_source=%q, got %v", testSourceEnvEventKey, result["event_key_source"])
-	}
-}
-
-func TestAuthStatus_CustomAPIURL(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	config.ResetForTest()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{
-		APIBaseURL: "https://custom.inngest.example.com",
-	}
-	state.APIBaseURL = ""
-	state.DevServer = ""
-	state.Env = ""
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"status"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
-	}
-
-	if v, ok := result["custom_api_url"].(bool); !ok || !v {
-		t.Errorf("expected custom_api_url=true, got %v", result["custom_api_url"])
-	}
-}
-
-func TestAuthLoginWithSigningKeyFallback(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	config.ResetForTest()
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "")
-
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"login", "--signing-key", "signkey-test-aabb1122", "--signing-key-fallback", "signkey-test-ffaabb00"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	if state.Config.SigningKey != "signkey-test-aabb1122" {
-		t.Errorf("expected signing key %q, got %q", "signkey-test-aabb1122", state.Config.SigningKey)
-	}
-	if state.Config.SigningKeyFallback != "signkey-test-ffaabb00" {
-		t.Errorf("expected signing key fallback %q, got %q", "signkey-test-ffaabb00", state.Config.SigningKeyFallback)
-	}
-	// Output should contain redacted fallback
-	if !strings.Contains(got, "signing_key_fallback") {
-		t.Errorf("expected output to contain signing_key_fallback, got: %s", got)
-	}
-}
-
-func TestAuthLoginFallbackFromEnv(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	config.ResetForTest()
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "signkey-test-eeff0011")
-
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"login", "--signing-key", "signkey-test-aabb1122"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if state.Config.SigningKeyFallback != "signkey-test-eeff0011" {
-		t.Errorf("expected signing key fallback %q, got %q", "signkey-test-eeff0011", state.Config.SigningKeyFallback)
-	}
-}
-
-func TestAuthLoginInvalidFallbackKey(t *testing.T) {
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "")
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"login", "--signing-key", "signkey-test-aabb1122", "--signing-key-fallback", "bad-fallback"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	err := cmd.Execute()
-	if err == nil {
-		t.Fatal("expected error for invalid signing key fallback")
-	}
-	if !strings.Contains(err.Error(), "invalid signing key fallback") {
-		t.Errorf("expected error about invalid signing key fallback, got: %v", err)
-	}
-}
-
-func TestAuthCmd_BareHelp(t *testing.T) {
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-	err := cmd.Execute()
-	if err != nil {
-		t.Fatalf("unexpected error from bare auth command: %v", err)
+	_, err := runCmd(t, NewAuthCmd(), "login", "--api-key", authAPIKey, "--signing-key-fallback", "bad-fallback")
+	requireExit(t, err, clierr.ExitUsage)
+	requireErrContains(t, err, "invalid signing key fallback")
+	if authSaved(t).SigningKeyFallback != "signkey-test-0099" {
+		t.Errorf("a rejected fallback must not be saved: %+v", authSaved(t))
 	}
 }
 
 func TestAuthLogin_SaveError(t *testing.T) {
-	config.ResetForTest()
-	t.Setenv("INNGEST_CLI_CONFIG", "/dev/null/impossible/cli.json")
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
+	authSetup(t)
+	authBreakConfigPath(t)
 
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
+	_, err := runCmd(t, NewAuthCmd(), "login", "--signing-key", testSigningKey)
+	requireErrContains(t, err, "saving config")
+}
 
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"login", "--signing-key", "signkey-test-abc123"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	err := cmd.Execute()
-	if err == nil {
-		t.Fatal("expected error when config save fails")
+func TestAuthLogout(t *testing.T) {
+	authSetup(t)
+	state.Config = &config.Config{
+		APIKey: authAPIKey, SigningKey: testSigningKey, SigningKeyFallback: authFallbackKey,
+		EventKey: authEventKey, ActiveEnv: "staging",
 	}
-	if !strings.Contains(err.Error(), "saving config") {
-		t.Errorf("expected error about saving config, got: %v", err)
+
+	got, err := runCmd(t, NewAuthCmd(), "logout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj := decodeObject(t, got); obj["status"] != "logged_out" || obj["message"] != "Credentials cleared" {
+		t.Errorf("output = %v", obj)
+	}
+	want := config.Config{ActiveEnv: "staging"}
+	if saved := authSaved(t); *saved != want {
+		t.Errorf("saved = %+v, want only the non-credential settings", saved)
+	}
+	if *state.Config != want {
+		t.Errorf("state.Config = %+v", state.Config)
 	}
 }
 
 func TestAuthLogout_SaveError(t *testing.T) {
-	config.ResetForTest()
-	t.Setenv("INNGEST_CLI_CONFIG", "/dev/null/impossible/cli.json")
+	authSetup(t)
+	state.Config = &config.Config{SigningKey: testSigningKey}
+	authBreakConfigPath(t)
 
+	_, err := runCmd(t, NewAuthCmd(), "logout")
+	requireErrContains(t, err, "saving config")
+}
+
+func TestAuthStatus_ConfigCredentials(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/account": jsonOK(authAccountBody)})
+	setupCloudState(t, srv.URL)
+	state.Env = "staging"
 	state.Config = &config.Config{
-		SigningKey: "signkey-test-abc123",
-		EventKey:   "evt-key-xyz",
+		APIKey: authAPIKey, SigningKey: testSigningKey, SigningKeyFallback: authFallbackKey, EventKey: authEventKey,
 	}
-	state.Output = testOutputJSON
 
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"logout"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	err := cmd.Execute()
-	if err == nil {
-		t.Fatal("expected error when config save fails")
+	obj, err := authStatus(t)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(err.Error(), "saving config") {
-		t.Errorf("expected error about saving config, got: %v", err)
+	want := map[string]any{
+		"authenticated": true, "environment": "staging", "apiBaseUrl": srv.URL, "devServerUrl": srv.URL,
+		"apiKey": config.Redact(authAPIKey), "apiKeySource": sourceConfig,
+		"signingKey": config.Redact(testSigningKey), "signingKeySource": sourceConfig,
+		"signingKeyFallback": config.Redact(authFallbackKey), "signingKeyFallbackSource": sourceConfig,
+		"eventKey": config.Redact(authEventKey), "eventKeySource": sourceConfig,
+		"customApiUrl": true, "apiValidation": "ok", "apiValidationDetail": "credential accepted",
+	}
+	if len(obj) != len(want) {
+		t.Errorf("status has %d fields, want %d: %v", len(obj), len(want), obj)
+	}
+	for k, v := range want {
+		if obj[k] != v {
+			t.Errorf("%s = %v, want %v", k, obj[k], v)
+		}
+	}
+	req := rec.last(t)
+	if len(rec.all()) != 1 || req.Method != http.MethodGet || req.Path != "/v2/account" || req.Auth != "Bearer "+authAPIKey {
+		t.Errorf("credential check request = %+v", req)
 	}
 }
 
-func TestAuthStatus_FallbackFromEnv(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	config.ResetForTest()
+func TestAuthStatus_EnvSources(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{"GET /v2/account": jsonOK(authAccountBody)})
+	setupCloudState(t, srv.URL)
+	state.Config = &config.Config{SigningKey: testSigningKey}
+	t.Setenv("INNGEST_API_KEY", authEnvAPIKey)
+	t.Setenv("INNGEST_SIGNING_KEY", "signkey-test-0011")
+	t.Setenv("INNGEST_EVENT_KEY", "evt-env-key-22")
 
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "signkey-test-eeff0011")
-	t.Setenv("INNGEST_EVENT_KEY", "")
+	obj, err := authStatus(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"apiKey": config.Redact(authEnvAPIKey), "apiKeySource": "env (INNGEST_API_KEY)",
+		"signingKey":       config.Redact("signkey-test-0011"),
+		"signingKeySource": "env (INNGEST_SIGNING_KEY; overrides config)",
+		"eventKey":         config.Redact("evt-env-key-22"), "eventKeySource": "env (INNGEST_EVENT_KEY)",
+		"signingKeyFallback": authNotConfig, "apiValidation": "ok",
+	}
+	for k, v := range want {
+		if obj[k] != v {
+			t.Errorf("%s = %v, want %v", k, obj[k], v)
+		}
+	}
+	if _, ok := obj["signingKeyFallbackSource"]; ok {
+		t.Errorf("a missing key must have no source: %v", obj)
+	}
+	if rec.last(t).Auth != "Bearer "+authEnvAPIKey {
+		t.Errorf("INNGEST_API_KEY must be the credential, got %q", rec.last(t).Auth)
+	}
+}
 
-	state.Config = &config.Config{SigningKey: "signkey-test-aabb1122"}
-	state.APIBaseURL = ""
-	state.DevServer = ""
-	state.Env = ""
-	state.Output = testOutputJSON
+func TestAuthStatus_InsufficientScopeStillOK(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"GET /v2/account": jsonStatus(http.StatusForbidden, `{"errors":[{"code":"insufficient_scope","message":"missing scope account:read"}]}`),
+	})
+	setupCloudState(t, srv.URL)
 
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"status"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
+	obj, err := authStatus(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj["authenticated"] != true || obj["apiValidation"] != "ok" {
+		t.Errorf("status = %v", obj)
+	}
+	if detail, _ := obj["apiValidationDetail"].(string); !strings.Contains(detail, "account scope") {
+		t.Errorf("detail = %q", detail)
+	}
+}
 
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
+func TestAuthStatus_RejectedCredential(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"GET /v2/account": jsonStatus(http.StatusUnauthorized, v2Unauthorized),
+	})
+	setupCloudState(t, srv.URL)
+
+	obj, err := authStatus(t)
+	requireExit(t, err, clierr.ExitAuth)
+	if obj["authenticated"] != false || obj["apiValidation"] != "failed" || obj["signingKeySource"] != sourceConfig {
+		t.Errorf("status = %v", obj)
+	}
+	if msg, _ := obj["apiValidationError"].(string); msg != err.Error() || !strings.Contains(msg, "authorization_header_missing") {
+		t.Errorf("apiValidationError = %q, err = %v", msg, err)
+	}
+	if _, ok := obj["apiValidationDetail"]; ok {
+		t.Errorf("a failed check has no detail: %v", obj)
+	}
+}
+
+func TestAuthStatus_ForbiddenOtherCodeFails(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"GET /v2/account": jsonStatus(http.StatusForbidden, `{"errors":[{"code":"forbidden","message":"key revoked"}]}`),
+	})
+	setupCloudState(t, srv.URL)
+
+	obj, err := authStatus(t)
+	requireExit(t, err, clierr.ExitAuth)
+	requireErrContains(t, err, "key revoked")
+	if obj["apiValidation"] != "failed" || obj["authenticated"] != false {
+		t.Errorf("status = %v", obj)
+	}
+}
+
+func TestAuthStatus_NoCheck(t *testing.T) {
+	srv, rec := newMockServer(t, nil)
+
+	t.Run("dev mode", func(t *testing.T) {
+		setupDevState(t, srv.URL)
+		obj, err := authStatus(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if obj["authenticated"] != true || obj["apiValidation"] != nil {
+			t.Errorf("status = %v", obj)
 		}
 	})
 
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
-	}
-
-	if v, ok := result["signing_key_fallback_source"].(string); !ok || v != "env (INNGEST_SIGNING_KEY_FALLBACK)" {
-		t.Errorf("expected signing_key_fallback_source=%q, got %v", "env (INNGEST_SIGNING_KEY_FALLBACK)", result["signing_key_fallback_source"])
-	}
-}
-
-func TestAuthStatus_FallbackFromBoth(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	config.ResetForTest()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "signkey-test-eeff0011")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{
-		SigningKey:         "signkey-test-aabb1122",
-		SigningKeyFallback: "signkey-test-ccff0022",
-	}
-	state.APIBaseURL = ""
-	state.DevServer = ""
-	state.Env = ""
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"status"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
+	t.Run("no credential", func(t *testing.T) {
+		setupCloudState(t, config.DefaultAPIBaseURL)
+		state.Config = &config.Config{EventKey: authEventKey}
+		obj, err := authStatus(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range []string{"apiKey", "signingKey", "signingKeyFallback"} {
+			if obj[k] != authNotConfig || obj[k+"Source"] != nil {
+				t.Errorf("%s = %v (source %v)", k, obj[k], obj[k+"Source"])
+			}
+		}
+		if obj["authenticated"] != false || obj["apiValidation"] != nil || obj["customApiUrl"] != nil ||
+			obj["apiBaseUrl"] != config.DefaultAPIBaseURL || obj["eventKeySource"] != sourceConfig {
+			t.Errorf("status = %v", obj)
 		}
 	})
 
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
-	}
-
-	if v, ok := result["signing_key_fallback_source"].(string); !ok || v != testSourceConfigEnvAlsoSet {
-		t.Errorf("expected signing_key_fallback_source=%q, got %v", testSourceConfigEnvAlsoSet, result["signing_key_fallback_source"])
+	if n := len(rec.all()); n != 0 {
+		t.Errorf("no credential check expected, got %d requests", n)
 	}
 }
 
-func TestAuthStatus_EventKeyFromBoth(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	config.ResetForTest()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "")
-	t.Setenv("INNGEST_EVENT_KEY", "evt-from-env")
-
-	state.Config = &config.Config{EventKey: "evt-from-config"}
-	state.APIBaseURL = ""
-	state.DevServer = ""
-	state.Env = ""
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"status"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
-	}
-
-	if v, ok := result["event_key_source"].(string); !ok || v != testSourceConfigEnvAlsoSet {
-		t.Errorf("expected event_key_source=%q, got %v", testSourceConfigEnvAlsoSet, result["event_key_source"])
-	}
-}
-
-func TestAuthStatus_EventKeyFromConfig(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	config.ResetForTest()
-
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_SIGNING_KEY_FALLBACK", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
-	state.Config = &config.Config{EventKey: "evt-from-config-only"}
-	state.APIBaseURL = ""
-	state.DevServer = ""
-	state.Env = ""
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"status"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	got := captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("failed to parse JSON output: %v\nraw output: %s", err, got)
-	}
-
-	if v, ok := result["event_key_source"].(string); !ok || v != testSourceConfig {
-		t.Errorf("expected event_key_source=%q, got %v", testSourceConfig, result["event_key_source"])
-	}
-}
-
-func TestAuthLogin_InteractivePrompt(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	t.Setenv("INNGEST_EVENT_KEY", "")
-
+func TestAuthStatus_PrintError(t *testing.T) {
+	setupCloudState(t, config.DefaultAPIBaseURL)
 	state.Config = &config.Config{}
-	state.Output = testOutputJSON
 
-	// Mock isInteractive to return true
-	oldInteractive := isInteractiveFn
-	isInteractiveFn = func() bool { return true }
-	t.Cleanup(func() { isInteractiveFn = oldInteractive })
-
-	// Mock readSecret to return a valid signing key
-	oldSecret := readSecretFn
-	callCount := 0
-	readSecretFn = func(prompt string) (string, error) {
-		callCount++
-		if callCount == 1 {
-			return "signkey-test-1a2b3c4d", nil
-		}
-		return "evt-interactive-key", nil // event key
+	closed, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { readSecretFn = oldSecret })
+	_ = closed.Close()
+	old := os.Stdout
+	os.Stdout = closed
+	defer func() { os.Stdout = old }()
 
 	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"login"})
+	cmd.SetArgs([]string{"status"})
 	cmd.SetOut(&bytes.Buffer{})
 	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetContext(context.Background())
+	err = cmd.Execute()
+	os.Stdout = old
+	if !errors.Is(err, os.ErrClosed) {
+		t.Errorf("err = %v, want the stdout write error", err)
+	}
+}
 
-	captureStdout(t, func() {
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
+func TestAuthKeySource(t *testing.T) {
+	for _, tc := range []struct{ env, cfg, want string }{
+		{"e", "c", "env (VAR; overrides config)"},
+		{"e", "", "env (VAR)"},
+		{"", "c", sourceConfig},
+		{"", "", ""},
+	} {
+		if got := keySource(tc.env, tc.cfg, "VAR"); got != tc.want {
+			t.Errorf("keySource(%q, %q) = %q, want %q", tc.env, tc.cfg, got, tc.want)
 		}
-	})
-
-	if state.Config.SigningKey != "signkey-test-1a2b3c4d" {
-		t.Errorf("expected signing key %q, got %q", "signkey-test-1a2b3c4d", state.Config.SigningKey)
-	}
-	if state.Config.EventKey != "evt-interactive-key" {
-		t.Errorf("expected event key %q, got %q", "evt-interactive-key", state.Config.EventKey)
 	}
 }
 
-func TestAuthLogin_InteractiveReadSecretError(t *testing.T) {
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
-
-	oldInteractive := isInteractiveFn
-	isInteractiveFn = func() bool { return true }
-	t.Cleanup(func() { isInteractiveFn = oldInteractive })
-
-	oldSecret := readSecretFn
-	readSecretFn = func(prompt string) (string, error) {
-		return "", fmt.Errorf("terminal error")
+func TestValidateSigningKey(t *testing.T) {
+	for _, key := range []string{testSigningKey, "signkey-prod-ABCDEF12", "signkey-branch-00", "abcdef0123456789", "AB"} {
+		if err := validateSigningKey(key); err != nil {
+			t.Errorf("validateSigningKey(%q) = %v, want nil", key, err)
+		}
 	}
-	t.Cleanup(func() { readSecretFn = oldSecret })
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"login"})
-	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetErr(&bytes.Buffer{})
-
-	err := cmd.Execute()
-	if err == nil {
-		t.Fatal("expected error when readSecret fails")
+	for key, want := range map[string]string{
+		"":                 "cannot be empty",
+		"signkey-prod":     "signkey-{env}-{hex}",
+		"signkey-prod-":    "signkey-{env}-{hex}",
+		"signkey-prod-abc": "even length",
+		"signkey-a-b-cd":   "not valid hex",
+		"signkey-prod-zz":  "not valid hex",
+		"abc":              "hex string with even length",
+		"not-hex-string!!": "valid hex string",
+	} {
+		err := validateSigningKey(key)
+		requireErrContains(t, err, want)
 	}
 }
 
-func TestReadSecret_DefaultNonTerminal(t *testing.T) {
-	// Don't override readSecretFn — use the default which calls term.ReadPassword.
-	// In tests, stdin is not a terminal, so it should fail.
-	_, err := readSecret("test prompt: ")
-	if err == nil {
-		t.Fatal("expected error when stdin is not a terminal")
-	}
-	if !strings.Contains(err.Error(), "failed to read input") {
-		t.Errorf("expected 'failed to read input' error, got: %v", err)
-	}
-}
-
-func TestDefaultReadSecret_Success(t *testing.T) {
-	// Mock termReadPasswordFn to simulate a successful terminal read.
+func TestReadSecret_Default(t *testing.T) {
 	old := termReadPasswordFn
-	termReadPasswordFn = func(fd int) ([]byte, error) {
-		return []byte("  my-secret  "), nil
-	}
 	t.Cleanup(func() { termReadPasswordFn = old })
 
-	got, err := defaultReadSecret("prompt: ")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	var fd int
+	termReadPasswordFn = func(f int) ([]byte, error) {
+		fd = f
+		return []byte("  my-secret \n"), nil
 	}
-	if got != "my-secret" {
-		t.Errorf("got %q, want %q", got, "my-secret")
+	var got string
+	var err error
+	stderr := captureStderr(t, func() { got, err = readSecret("Secret: ") })
+	if err != nil || got != "my-secret" {
+		t.Errorf("readSecret = %q, %v", got, err)
+	}
+	if stderr != "Secret: \n" || fd != int(syscall.Stdin) { //nolint:unconvert // required for Windows compatibility
+		t.Errorf("stderr = %q, fd = %d", stderr, fd)
+	}
+
+	termReadPasswordFn = func(int) ([]byte, error) { return nil, errors.New("not a terminal") }
+	_ = captureStderr(t, func() { _, err = defaultReadSecret("Secret: ") })
+	requireErrContains(t, err, "failed to read input: not a terminal")
+}
+
+func TestReadSecret_IsInteractiveDefault(t *testing.T) {
+	if got, want := isInteractive(), term.IsTerminal(int(syscall.Stdin)); got != want { //nolint:unconvert // required for Windows compatibility
+		t.Errorf("isInteractive() = %v, want %v", got, want)
 	}
 }
 
-// TestValidateSigningKey_CloudFormatErrors covers the signkey-* prefixed
-// validation branches: malformed structure, odd-length hex, and invalid hex.
-func TestValidateSigningKey_CloudFormatErrors(t *testing.T) {
-	tests := []struct {
-		name    string
-		key     string
-		wantMsg string
-	}{
-		{
-			name:    "missing hex segment",
-			key:     "signkey-prod",
-			wantMsg: "format signkey-{env}-{hex}",
-		},
-		{
-			name:    "empty hex segment",
-			key:     "signkey-prod-",
-			wantMsg: "format signkey-{env}-{hex}",
-		},
-		{
-			name:    "odd length hex segment",
-			key:     "signkey-prod-abc",
-			wantMsg: "even length",
-		},
-		{
-			name:    "non-hex characters",
-			key:     "signkey-prod-zzzz",
-			wantMsg: "not valid hex",
-		},
+func TestAuthLogin_BlankEventKeyKeepsSavedKey(t *testing.T) {
+	setupCloudState(t, "http://127.0.0.1:1")
+	setInteractive(t, false)
+	state.Config = &config.Config{EventKey: "saved-event-key"}
+	if _, err := runCmd(t, NewAuthCmd(), "login", "--signing-key", testSigningKey, "--event-key", "   "); err != nil {
+		t.Fatal(err)
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := validateSigningKey(tt.key)
-			if err == nil {
-				t.Fatalf("validateSigningKey(%q) = nil, want error", tt.key)
-			}
-			if !strings.Contains(err.Error(), tt.wantMsg) {
-				t.Errorf("error = %q, want it to contain %q", err.Error(), tt.wantMsg)
-			}
-		})
-	}
-}
-
-// TestAuthLoginWithAPIKey covers the --api-key branch, which stores the API
-// key rather than the signing key.
-func TestAuthLoginWithAPIKey(t *testing.T) {
-	cfgPath := filepath.Join(t.TempDir(), "cli.json")
-	t.Setenv("INNGEST_CLI_CONFIG", cfgPath)
-	t.Setenv("INNGEST_API_KEY", "")
-	t.Setenv("INNGEST_SIGNING_KEY", "")
-	// The resolved config path is cached in a package-level sync.Once, so it
-	// must be reset or an earlier test's path is reused and the save lands
-	// outside this test's temp dir.
-	config.ResetForTest()
-
-	state.Config = &config.Config{}
-	state.Output = testOutputJSON
-
-	cmd := NewAuthCmd()
-	cmd.SetArgs([]string{"login", "--api-key", "ak-test-abc123"})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("auth login --api-key returned error: %v", err)
-	}
-
-	if state.Config.APIKey != "ak-test-abc123" {
-		t.Errorf("APIKey = %q, want %q", state.Config.APIKey, "ak-test-abc123")
-	}
-
-	data, err := os.ReadFile(cfgPath)
-	if err != nil {
-		t.Fatalf("reading saved config: %v", err)
-	}
-	if !strings.Contains(string(data), "ak-test-abc123") {
-		t.Errorf("saved config does not contain the API key, got: %s", data)
+	if state.Config.EventKey != "saved-event-key" {
+		t.Errorf("event key = %q; a blank --event-key must not erase the saved one", state.Config.EventKey)
 	}
 }

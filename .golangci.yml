@@ -36,6 +36,10 @@ linters:
     goconst:
       min-len: 3
       min-occurrences: 3
+      ignore-tests: true
+      # goconst >=1.9 flags bare map keys, query params and command names; those aren't magic values.
+      ignore-string-values:
+        - '^[a-z][a-zA-Z_]*$'
   exclusions:
     presets:
       - comments

@@ -62,7 +62,7 @@ func TestDefaultConfigPath_UsesUserConfigDir(t *testing.T) {
 	}
 }
 
-// --- getConfigPath ---
+// --- getConfigPath / Path ---
 
 func TestGetConfigPath_ValidEnvVar(t *testing.T) {
 	dir := t.TempDir()
@@ -70,49 +70,40 @@ func TestGetConfigPath_ValidEnvVar(t *testing.T) {
 	t.Setenv("INNGEST_CLI_CONFIG", p)
 	resetConfig(t)
 
-	if got := getConfigPath(); got != p {
-		t.Errorf("got %q, want %q", got, p)
+	got, err := Path()
+	if err != nil || got != p {
+		t.Errorf("Path() = (%q, %v), want %q", got, err, p)
 	}
 }
 
-func TestGetConfigPath_RelativePath_FallsBackToDefault(t *testing.T) {
-	t.Setenv("INNGEST_CLI_CONFIG", "relative/path.json")
-	resetConfig(t)
-
-	got := getConfigPath()
-	if strings.Contains(got, "relative") {
-		t.Errorf("relative path should be rejected, got %q", got)
-	}
-	if !strings.HasSuffix(got, filepath.Join("inngest", "cli.json")) {
-		t.Errorf("expected default path ending inngest/cli.json, got %q", got)
+func TestGetConfigPath_InvalidEnvVarIsAnError(t *testing.T) {
+	for _, bad := range []string{
+		"relative/path.json",
+		filepath.Join(t.TempDir(), "config.toml"),
+		"/tmp/../etc/config.json",
+	} {
+		t.Run(bad, func(t *testing.T) {
+			t.Setenv("INNGEST_CLI_CONFIG", bad)
+			resetConfig(t)
+			if _, err := Path(); err == nil || !strings.Contains(err.Error(), "INNGEST_CLI_CONFIG") {
+				t.Errorf("Path() error = %v, want an INNGEST_CLI_CONFIG error", err)
+			}
+			if _, err := Load(); err == nil {
+				t.Error("Load() must fail with an invalid INNGEST_CLI_CONFIG")
+			}
+			if err := (&Config{}).Save(); err == nil {
+				t.Error("Save() must fail with an invalid INNGEST_CLI_CONFIG")
+			}
+		})
 	}
 }
 
-func TestGetConfigPath_NonJSONSuffix_FallsBackToDefault(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "config.toml")
+func TestGetConfigPath_DotsInsideNameAllowed(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "my..config.json")
 	t.Setenv("INNGEST_CLI_CONFIG", p)
 	resetConfig(t)
-
-	got := getConfigPath()
-	if got == p {
-		t.Errorf("non-.json path should be rejected, got %q", got)
-	}
-	if !strings.HasSuffix(got, filepath.Join("inngest", "cli.json")) {
-		t.Errorf("expected default path ending inngest/cli.json, got %q", got)
-	}
-}
-
-func TestGetConfigPath_TraversalRejected(t *testing.T) {
-	t.Setenv("INNGEST_CLI_CONFIG", "/tmp/../etc/config.json")
-	resetConfig(t)
-
-	got := getConfigPath()
-	// filepath.Clean resolves the .., so it becomes /etc/config.json which is valid.
-	// But paths with .. before Clean that resolve to absolute .json are accepted by design.
-	// The key protection is: no ".." in the cleaned path.
-	if strings.Contains(got, "..") {
-		t.Errorf("path with traversal should be rejected, got %q", got)
+	if got, err := Path(); err != nil || got != p {
+		t.Errorf("Path() = (%q, %v)", got, err)
 	}
 }
 
@@ -121,9 +112,25 @@ func TestGetConfigPath_Default(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "")
 	resetConfig(t)
 
-	got := getConfigPath()
-	if !strings.HasSuffix(got, filepath.Join("inngest", "cli.json")) {
-		t.Errorf("expected default path ending inngest/cli.json, got %q", got)
+	got, err := Path()
+	if err != nil || !strings.HasSuffix(got, filepath.Join("inngest", "cli.json")) {
+		t.Errorf("Path() = (%q, %v), want default ending inngest/cli.json", got, err)
+	}
+}
+
+func TestGetEventAPIBaseURL(t *testing.T) {
+	t.Setenv("INNGEST_EVENT_API_BASE_URL", "")
+	c := &Config{}
+	if got := c.GetEventAPIBaseURL(); got != "" {
+		t.Errorf("default = %q, want empty", got)
+	}
+	c.EventAPIBaseURL = "https://events.example.com"
+	if got := c.GetEventAPIBaseURL(); got != c.EventAPIBaseURL {
+		t.Errorf("config = %q", got)
+	}
+	t.Setenv("INNGEST_EVENT_API_BASE_URL", "https://env.example.com")
+	if got := c.GetEventAPIBaseURL(); got != "https://env.example.com" {
+		t.Errorf("env should win, got %q", got)
 	}
 }
 

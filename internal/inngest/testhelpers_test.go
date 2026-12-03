@@ -44,7 +44,6 @@ const (
 	testPathV2Apps   = "/v2/apps"
 	testPathV2Envs   = "/v2/envs"
 	testPathV2Events = "/v2/events"
-	testPathDevGQL   = "/v0/gql"
 
 	testEmptyListResp   = `{"data": [], "page": {"hasMore": false}}`
 	testUnauthorized    = `{"errors": [{"code": "invalid_signing_key", "message": "invalid signing key"}]}`
@@ -55,10 +54,6 @@ const (
 	// testInvalidURL contains a NUL byte, so net/url rejects it before any
 	// connection is attempted — it exercises request-construction failures.
 	testInvalidURL = "http://invalid\x00host"
-
-	// testMsgInvalidKey is the message carried by testUnauthorized; asserting on
-	// it proves the server's error text survives the wrapping chain.
-	testMsgInvalidKey = "invalid signing key"
 )
 
 // errBodyReader is an io.ReadCloser whose Read always returns an error.
@@ -205,87 +200,6 @@ func decodeJSONBody(t *testing.T, r *http.Request) map[string]any {
 	return body
 }
 
-// gqlRecorder stores the GraphQL requests a dev-server stub received.
-type gqlRecorder struct {
-	mu    sync.Mutex
-	calls []graphqlRequest
-}
-
-func (r *gqlRecorder) add(req graphqlRequest) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.calls = append(r.calls, req)
-}
-
-// countOp returns how many recorded requests used the given operation name.
-func (r *gqlRecorder) countOp(op string) int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	n := 0
-	for _, call := range r.calls {
-		if call.OperationName == op {
-			n++
-		}
-	}
-	return n
-}
-
-// waitFor blocks until cond returns true, failing the test if it never does.
-// It polls rather than sleeping a fixed duration so tests stay fast and are
-// not tied to a wall-clock guess.
-func waitFor(t *testing.T, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal("timed out waiting for condition")
-}
-
-// last returns the most recent request, failing the test if none were made.
-func (r *gqlRecorder) last(t *testing.T) graphqlRequest {
-	t.Helper()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.calls) == 0 {
-		t.Fatal("no GraphQL requests were made")
-	}
-	return r.calls[len(r.calls)-1]
-}
-
-// newDevGQLServer stubs the dev server GraphQL endpoint (POST /v0/gql). Each
-// request is dispatched on its operationName to the matching response body;
-// unknown operations fail the test. Every request is recorded.
-func newDevGQLServer(t *testing.T, responses map[string]string) (*httptest.Server, *gqlRecorder) {
-	t.Helper()
-	rec := &gqlRecorder{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requireRequest(t, r, http.MethodPost, testPathDevGQL, "")
-		if ct := r.Header.Get("Content-Type"); ct != testApplicationJSON {
-			t.Errorf("Content-Type = %q, want %q", ct, testApplicationJSON)
-		}
-		var req graphqlRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Errorf("decode graphql request: %v", err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		rec.add(req)
-		body, ok := responses[req.OperationName]
-		if !ok {
-			t.Errorf("unexpected GraphQL operation %q", req.OperationName)
-			writeJSON(w, http.StatusBadRequest, `{"errors":[{"message":"unexpected operation"}]}`)
-			return
-		}
-		writeJSON(w, http.StatusOK, body)
-	}))
-	t.Cleanup(srv.Close)
-	return srv, rec
-}
-
 // v2Route is one stubbed v2 endpoint: the handler receives the request and
 // returns the JSON body to send with status 200.
 type v2Route func(t *testing.T, r *http.Request) string
@@ -339,4 +253,56 @@ func staticRoute(body string) v2Route {
 // only the maxListPages guard can end the caller's pagination loop.
 func alwaysMoreRoute(item string) v2Route {
 	return staticRoute(`{"data": [` + item + `], "page": {"cursor": "` + testCursor2 + `", "hasMore": true}}`)
+}
+
+// newDevServer stubs dev-server v2 endpoints keyed by "METHOD /api/v2/path".
+// It fails the test if a credential is ever sent: dev mode must not leak keys.
+func newDevServer(t *testing.T, routes map[string]v2Route) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "" {
+			t.Errorf("dev mode sent Authorization %q", got)
+		}
+		route, ok := routes[r.Method+" "+r.URL.Path]
+		if !ok {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			writeJSON(w, http.StatusNotFound, testNotFoundResp)
+			return
+		}
+		writeJSON(w, http.StatusOK, route(t, r))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// readBody returns the raw request body.
+func readBody(t *testing.T, r *http.Request) string {
+	t.Helper()
+	b, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Fatalf("read request body: %v", err)
+	}
+	return string(b)
+}
+
+// signingKeyClient returns a cloud client authenticated with a signing key,
+// as the v1 endpoints require.
+func signingKeyClient(srv *httptest.Server) *Client {
+	return NewClient(ClientOptions{APIBaseURL: srv.URL, SigningKey: testSigningKey})
+}
+
+// defaultRetryBackoff is the production schedule, saved before init shortens it.
+var defaultRetryBackoff = retryBackoff
+
+func init() {
+	// Keep retry tests fast; TestRetryBackoffDefault covers the real schedule.
+	retryBackoff = func(attempt int) time.Duration { return time.Duration(attempt+1) * time.Millisecond }
+}
+
+// withBackoff sets the retry backoff for one test.
+func withBackoff(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := retryBackoff
+	retryBackoff = func(int) time.Duration { return d }
+	t.Cleanup(func() { retryBackoff = old })
 }

@@ -1,775 +1,992 @@
 package commands
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"net/http"
+	"os"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Coastal-Programs/inggest-cli/internal/cli/clierr"
 	"github.com/Coastal-Programs/inggest-cli/internal/cli/state"
+	"github.com/Coastal-Programs/inggest-cli/internal/common/config"
 	"github.com/Coastal-Programs/inggest-cli/internal/inngest"
+	"github.com/Coastal-Programs/inggest-cli/pkg/output"
 )
 
 const (
-	v2RunJSON = `{"id":"01RUN1","status":"COMPLETED","app":{"id":"app-1","name":"my-app"},
-		"function":{"id":"fn-1","name":"My Fn","slug":"my-fn","app":{"id":"app-1"}},
-		"trigger":{"eventName":"user.signup","eventIds":["01EV"],"isBatch":false},
+	v2RunJSON = `{"id":"01RUN1","status":"COMPLETED","app":{"id":"app-1"},
+		"function":{"id":"fn-1","name":"My Fn","slug":"app-1-fn-1","app":{"id":"app-1"}},
+		"trigger":{"eventName":"user.signup","eventIds":["01EV"],"isBatch":true,"batchId":"b1","cronSchedule":"* * * * *"},
 		"queuedAt":"2024-01-01T00:00:00Z","startedAt":"2024-01-01T00:00:01Z","endedAt":"2024-01-01T00:00:02Z",
-		"durationMs":"1000","output":{"ok":true}}`
+		"durationMs":"1000","output":{"ok":true},"isDeferred":true,"deferredFrom":{"functionSlug":"parent"}}`
 	v2RunsPage  = `{"data":[` + v2RunJSON + `],"page":{"cursor":"next-1","hasMore":true,"limit":20}}`
 	v2TraceJSON = `{"data":{"runId":"01RUN1","rootSpan":{"id":"s1","name":"my-fn","status":"COMPLETED","stepOp":"RUN","durationMs":"12",
-		"children":[{"id":"s2","name":"step-a","status":"COMPLETED","stepOp":"RUN","durationMs":"5"}]}}}`
+		"children":[{"id":"s2","name":"step-a","status":"COMPLETED","stepOp":"RUN","startedAt":"2024-01-01T00:00:01Z","endedAt":"2024-01-01T00:00:01.5Z"}]}}}`
 )
 
-func runRuns(t *testing.T, args ...string) (string, error) {
-	t.Helper()
-	cmd := NewRunsCmd()
-	cmd.SetArgs(args)
-	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetErr(&bytes.Buffer{})
-	var err error
-	out := captureStdout(t, func() { err = cmd.Execute() })
-	return out, err
+// runJSON returns a v2 run body with the given status.
+func runJSON(id, status string) string {
+	return `{"data":{"id":"` + id + `","status":"` + status + `","function":{"id":"fn-1","name":"My Fn"}}}`
 }
 
 func TestRunsCmdHasSubcommands(t *testing.T) {
 	cmd := NewRunsCmd()
-	for _, name := range []string{"list", "get", "trace", "cancel", "replay", "watch"} {
-		if sub, _, err := cmd.Find([]string{name}); err != nil || sub == nil || sub.Name() != name {
+	for _, name := range []string{"list", "get", "wait", "trace", "cancel", "replay", "watch", "jobs", "score"} {
+		if sub, _, err := cmd.Find([]string{name}); err != nil || sub.Name() != name {
 			t.Errorf("expected subcommand %q", name)
 		}
 	}
+	if _, err := runCmd(t, NewRunsCmd()); err != nil {
+		t.Errorf("bare group should print help: %v", err)
+	}
 }
 
-func TestRunsList_QueryAndOutput(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": func(w http.ResponseWriter, r *http.Request) {
-			q := r.URL.Query()
-			if got := q["status"]; len(got) != 2 || got[0] != "FAILED" || got[1] != "CANCELLED" {
-				t.Errorf("status = %v", got)
-			}
-			if q.Get("limit") != "5" || q.Get("cursor") != "c1" || q.Get("order") != "ASC" || q.Get("timeField") != "startedAt" {
-				t.Errorf("query = %s", r.URL.RawQuery)
-			}
-			if q["functionId"][0] != testFnID || q["appId"][0] != "app-1" || q.Get("includeOutput") != queryTrue {
-				t.Errorf("query = %s", r.URL.RawQuery)
-			}
-			if q.Get("from") == "" || q.Get("until") == "" {
-				t.Errorf("expected from/until, got %s", r.URL.RawQuery)
-			}
-			jsonOK(v2RunsPage)(w, r)
-		},
-	})
-	defer srv.Close()
+func TestRunsList_QueryAndEnvelope(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{"/v2/runs": jsonOK(v2RunsPage)})
 	setupCloudState(t, srv.URL)
 
-	got, err := runRuns(t, "list", "--status", "failed,cancelled", "--limit", "5", "--after", "c1",
+	got, err := runCmd(t, NewRunsCmd(), "list", "--status", "failed,skipped", "--limit", "5", "--after", "c1",
 		"--order", "asc", "--time-field", "startedAt", "--function", "fn-1", "--app", "app-1",
-		"--since", "2h", "--until", "2024-06-01T00:00:00Z", "--output-data")
+		"--since", "2h", "--until", "2099-06-01T00:00:00Z", "--output-data", "--query", `event.data.x == 1`, "--deferred", "false")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	var page struct {
-		Runs []map[string]any `json:"runs"`
-		Page map[string]any   `json:"page"`
+	q := rec.last(t).Query
+	checks := map[string]string{
+		"limit": "5", "cursor": "c1", "order": "ASC", "timeField": "startedAt", "functionId": "fn-1",
+		"appId": "app-1", "query": `event.data.x == 1`, "isDeferred": "false",
 	}
-	if err := json.Unmarshal([]byte(got), &page); err != nil {
-		t.Fatalf("parse output: %v\n%s", err, got)
+	for k, want := range checks {
+		if len(q[k]) != 1 || q[k][0] != want {
+			t.Errorf("query %s = %v, want %q", k, q[k], want)
+		}
 	}
-	if len(page.Runs) != 1 || page.Runs[0]["functionID"] != "fn-1" || page.Runs[0]["eventName"] != "user.signup" {
-		t.Errorf("runs = %v", page.Runs)
+	if strings.Join(q["status"], ",") != "FAILED,SKIPPED" || strings.Join(q["include"], ",") != "output,deferredFrom" {
+		t.Errorf("status/include = %v / %v", q["status"], q["include"])
 	}
-	if page.Page["cursor"] != "next-1" || page.Page["hasMore"] != true {
-		t.Errorf("page = %v", page.Page)
+	if len(q["from"]) != 1 || len(q["until"]) != 1 {
+		t.Errorf("expected from/until, got %v", q)
+	}
+
+	items, page := decodeList(t, got)
+	if len(items) != 1 || items[0]["functionId"] != "fn-1" || items[0]["appId"] != "app-1" || items[0]["batchId"] != "b1" {
+		t.Errorf("items = %v", items)
+	}
+	if page["cursor"] != "next-1" || page["hasMore"] != true {
+		t.Errorf("page = %v", page)
 	}
 }
 
 func TestRunsList_Validation(t *testing.T) {
 	setupCloudState(t, "http://127.0.0.1:1")
-	for _, tc := range []struct{ args, want string }{
-		{"--limit 0", "--limit must be between"},
-		{"--limit 101", "--limit must be between"},
-		{"--since bogus", "invalid --since"},
-		{"--until bogus", "invalid --until"},
+	for _, args := range []string{
+		"--limit 0", "--limit 101", "--since bogus", "--until bogus", "--status DONE",
+		"--function fn-1", "--order sideways", "--time-field createdAt", "--deferred maybe",
+		"--since 1h --until 2h",
 	} {
-		_, err := runRuns(t, append([]string{"list"}, strings.Fields(tc.args)...)...)
-		if err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%s: err = %v, want %q", tc.args, err, tc.want)
+		_, err := runCmd(t, NewRunsCmd(), append([]string{"list"}, strings.Fields(args)...)...)
+		if exitCode(err) != clierr.ExitUsage {
+			t.Errorf("%s: err = %v, want a usage error", args, err)
 		}
 	}
 }
 
-func TestRunsList_TableAndAuthError(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{"/v2/runs": jsonOK(v2RunsPage)})
-	defer srv.Close()
+func TestRunsList_DeferredTrueAndTable(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{"/v2/runs": jsonOK(v2RunsPage)})
 	setupCloudState(t, srv.URL)
 	state.Output = testOutputTable
-	got, err := runRuns(t, "list")
+
+	got, stderr, err := runCmdStderr(t, NewRunsCmd(), "list", "--deferred", "TRUE")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if rec.last(t).Query["isDeferred"][0] != "true" {
+		t.Errorf("isDeferred = %v", rec.last(t).Query["isDeferred"])
 	}
 	for _, want := range []string{"ID", "STATUS", "FUNCTION", "DURATION", "01RUN1", "My Fn", "1s"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("table missing %q:\n%s", want, got)
 		}
 	}
-
-	bad := newMockServer(t, nil, map[string]http.HandlerFunc{"/v2/runs": jsonStatus(http.StatusUnauthorized, v2Unauthorized)})
-	defer bad.Close()
-	setupCloudState(t, bad.URL)
-	if _, err := runRuns(t, "list"); !inngest.IsAuthError(err) {
-		t.Errorf("expected auth error, got %v", err)
+	if !strings.Contains(stderr, "--after next-1") {
+		t.Errorf("expected a next-page hint on stderr, got %q", stderr)
 	}
 }
 
-func TestRunsGet_WithTrace(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs/01RUN1": func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Query().Get("includeOutput") != queryTrue {
-				t.Errorf("expected includeOutput=true, got %s", r.URL.RawQuery)
+func TestRunsList_All(t *testing.T) {
+	var calls atomic.Int32
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs": func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				jsonOK(v2RunsPage)(w, r)
+				return
 			}
-			jsonOK(`{"data":`+v2RunJSON+`}`)(w, r)
+			if r.URL.Query().Get("cursor") != "next-1" {
+				t.Errorf("second page cursor = %q", r.URL.Query().Get("cursor"))
+			}
+			jsonOK(`{"data":[`+v2RunJSON+`],"page":{"cursor":"unused","hasMore":false}}`)(w, r)
 		},
-		"/v2/runs/01RUN1/trace": jsonOK(v2TraceJSON),
 	})
-	defer srv.Close()
 	setupCloudState(t, srv.URL)
 
-	got, err := runRuns(t, "get", "01RUN1")
+	got, err := runCmd(t, NewRunsCmd(), "list", "--all")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	var run map[string]any
-	if err := json.Unmarshal([]byte(got), &run); err != nil {
-		t.Fatalf("parse: %v\n%s", err, got)
+	items, page := decodeList(t, got)
+	if len(items) != 2 || page["hasMore"] != false || page["cursor"] != nil || calls.Load() != 2 {
+		t.Errorf("items=%d page=%v calls=%d", len(items), page, calls.Load())
 	}
-	trace, _ := run["trace"].(map[string]any)
-	if trace["id"] != "s1" || len(trace["children"].([]any)) != 1 {
-		t.Errorf("trace = %v", run["trace"])
-	}
-	if out, _ := run["output"].(map[string]any); out["ok"] != true {
-		t.Errorf("output = %v", run["output"])
-	}
-
-	state.Output = testOutputText
-	got, err = runRuns(t, "get", "01RUN1")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	for _, want := range []string{"Run ID:", "01RUN1", "Status:", "COMPLETED", "Function:", "Duration:", "1s", "Output:", "Trace:", "step-a"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("text output missing %q:\n%s", want, got)
+	for _, req := range rec.all() {
+		if limit := strings.Join(req.Query["limit"], ","); limit != "100" {
+			t.Errorf("limit = %q, want 100", limit)
 		}
 	}
 }
 
-func TestRunsGet_TraceMissingAndNoTrace(t *testing.T) {
-	traceCalls := 0
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs/01RUN1": jsonOK(`{"data":{"id":"01RUN1","status":"QUEUED"}}`),
-		"/v2/runs/01RUN1/trace": func(w http.ResponseWriter, r *http.Request) {
-			traceCalls++
-			jsonStatus(http.StatusNotFound, `{"errors":[{"code":"not_found","message":"no trace"}]}`)(w, r)
-		},
+func TestRunsList_AllHonorsExplicitLimit(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs": jsonOK(`{"data":[],"page":{"hasMore":false}}`),
 	})
-	defer srv.Close()
 	setupCloudState(t, srv.URL)
 
-	got, err := runRuns(t, "get", "01RUN1")
-	if err != nil || strings.Contains(got, `"trace"`) {
-		t.Errorf("404 trace should be tolerated: err=%v out=%s", err, got)
+	if _, err := runCmd(t, NewRunsCmd(), "list", "--all", "--limit", "20"); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := runRuns(t, "get", "01RUN1", "--no-trace"); err != nil {
-		t.Errorf("--no-trace: %v", err)
+	if limit := strings.Join(rec.last(t).Query["limit"], ","); limit != "20" {
+		t.Errorf("limit = %q, want 20", limit)
 	}
-	if traceCalls != 1 {
-		t.Errorf("trace calls = %d, want 1 (--no-trace must skip it)", traceCalls)
+}
+
+func TestRunsList_AllTruncates(t *testing.T) {
+	var calls atomic.Int32
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs": func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == maxPages {
+				jsonOK(`{"data":[`+v2RunJSON+`],"page":{"cursor":"resume-here","hasMore":true}}`)(w, r)
+				return
+			}
+			jsonOK(v2RunsPage)(w, r)
+		},
+	})
+	setupCloudState(t, srv.URL)
+
+	got, stderr, err := runCmdStderr(t, NewRunsCmd(), "list", "--all")
+	if err != nil {
+		t.Fatal(err)
 	}
+	items, page := decodeList(t, got)
+	if len(items) != maxPages || page["hasMore"] != true || page["cursor"] != "resume-here" ||
+		!strings.Contains(stderr, "continue with --after resume-here") {
+		t.Errorf("items=%d page=%v stderr=%q", len(items), page, stderr)
+	}
+}
+
+func TestRunsList_Errors(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{"/v2/runs": jsonStatus(http.StatusUnauthorized, v2Unauthorized)})
+	setupCloudState(t, srv.URL)
+	_, err := runCmd(t, NewRunsCmd(), "list")
+	requireExit(t, err, clierr.ExitAuth)
+	_, err = runCmd(t, NewRunsCmd(), "list", "--all")
+	requireExit(t, err, clierr.ExitAuth)
+}
+
+func TestRunsGet_WithTrace(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs/01RUN1":       jsonOK(`{"data":` + v2RunJSON + `}`),
+		"/v2/runs/01RUN1/trace": jsonOK(v2TraceJSON),
+	})
+	setupCloudState(t, srv.URL)
+
+	got, err := runCmd(t, NewRunsCmd(), "get", "01RUN1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := decodeObject(t, got)
+	if run["id"] != "01RUN1" || run["trace"] == nil || run["deferredFrom"] == nil {
+		t.Errorf("run = %v", run)
+	}
+	for _, r := range rec.all() {
+		if r.Query["include"][0] != "output" {
+			t.Errorf("%s include = %v", r.Path, r.Query["include"])
+		}
+	}
+}
+
+func TestRunsGet_TextDetail(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs/01RUN1":       jsonOK(`{"data":` + v2RunJSON + `}`),
+		"/v2/runs/01RUN1/trace": jsonOK(v2TraceJSON),
+	})
+	setupCloudState(t, srv.URL)
+	state.Output = testOutputText
+
+	got, err := runCmd(t, NewRunsCmd(), "get", "01RUN1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Run ID:", "01RUN1", "My Fn (app-1-fn-1)", "Batch:", "b1", "Cron:", "Deferred by:", "parent",
+		"Output:", `{"ok":true}`, "Trace:", "step-a [RUN]", "500ms", "12ms"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("detail missing %q:\n%s", want, got)
+		}
+	}
+
+	output.SetFields([]string{"id"})
+	got, err = runCmd(t, NewRunsCmd(), "get", "01RUN1", "--no-trace")
+	if err != nil || strings.Contains(got, "Run ID:") || !strings.Contains(got, "id: 01RUN1") {
+		t.Errorf("--fields should bypass the detail view: %q (%v)", got, err)
+	}
+}
+
+func TestRunsGet_TraceStates(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs/queued":       jsonOK(runJSON("queued", "QUEUED")),
+		"/v2/runs/queued/trace": jsonStatus(http.StatusNotFound, v2NotFound),
+		"/v2/runs/broken":       jsonOK(runJSON("broken", "RUNNING")),
+		"/v2/runs/broken/trace": jsonStatus(http.StatusBadRequest, v2BadRequest),
+	})
+	setupCloudState(t, srv.URL)
+
+	got, err := runCmd(t, NewRunsCmd(), "get", "queued")
+	if err != nil || decodeObject(t, got)["trace"] != nil {
+		t.Fatalf("queued run: %v %s", err, got)
+	}
+	_, err = runCmd(t, NewRunsCmd(), "get", "broken")
+	requireErrContains(t, err, "getting run trace")
+
+	_, err = runCmd(t, NewRunsCmd(), "get", "missing")
+	requireExit(t, err, clierr.ExitNotFound)
 }
 
 func TestRunsGet_Wait(t *testing.T) {
-	calls := 0
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs/01RUN1": func(w http.ResponseWriter, r *http.Request) {
-			calls++
-			status := "RUNNING"
-			if calls > 1 {
-				status = "COMPLETED"
+	var polls atomic.Int32
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs/r1": func(w http.ResponseWriter, r *http.Request) {
+			if polls.Add(1) < 3 {
+				jsonOK(runJSON("r1", "RUNNING"))(w, r)
+				return
 			}
-			jsonOK(`{"data":{"id":"01RUN1","status":"`+status+`"}}`)(w, r)
+			jsonOK(runJSON("r1", "COMPLETED"))(w, r)
 		},
-		"/v2/runs/01RUN1/trace": jsonStatus(http.StatusNotFound, `{"errors":[]}`),
+		"/v2/runs/r2":       jsonOK(runJSON("r2", "FAILED")),
+		"/v2/runs/r3":       jsonOK(runJSON("r3", "RUNNING")),
+		"/v2/runs/r1/trace": jsonOK(v2TraceJSON),
+		"/v2/runs/r2/trace": jsonOK(v2TraceJSON),
 	})
-	defer srv.Close()
 	setupCloudState(t, srv.URL)
 
-	got, err := runRuns(t, "get", "01RUN1", "--wait")
-	if err != nil || !strings.Contains(got, `"COMPLETED"`) || calls < 2 {
-		t.Errorf("--wait: err=%v calls=%d out=%s", err, calls, got)
+	got, err := runCmd(t, NewRunsCmd(), "get", "r1", "--wait")
+	if err != nil || decodeObject(t, got)["status"] != "COMPLETED" || polls.Load() != 3 {
+		t.Fatalf("wait: %v after %d polls: %s", err, polls.Load(), got)
 	}
+
+	got, err = runCmd(t, NewRunsCmd(), "get", "r2", "--wait")
+	requireExit(t, err, clierr.ExitCheckFailed)
+	if decodeObject(t, got)["status"] != "FAILED" {
+		t.Errorf("the failed run must still be printed: %s", got)
+	}
+
+	_, err = runCmd(t, NewRunsCmd(), "get", "r3", "--wait", "--wait-timeout", "20ms")
+	requireExit(t, err, clierr.ExitNetwork)
+	requireErrContains(t, err, "timed out")
 }
 
-func TestWaitForRun_ContextCancelled(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	client := inngest.NewClient(inngest.ClientOptions{APIBaseURL: "http://127.0.0.1:1", SigningKey: "k"})
-	_, err := waitForRun(ctx, client, &inngest.FunctionRun{ID: "x", Status: "RUNNING"})
-	if err == nil || !strings.Contains(err.Error(), "waiting for run") {
-		t.Errorf("err = %v", err)
+func TestWaitForRun_CancelledAndPollError(t *testing.T) {
+	var polls atomic.Int32
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs/r1": func(w http.ResponseWriter, r *http.Request) {
+			if polls.Add(1) > 1 {
+				jsonStatus(http.StatusNotFound, v2NotFound)(w, r)
+				return
+			}
+			jsonOK(runJSON("r1", "RUNNING"))(w, r)
+		},
+	})
+	setupCloudState(t, srv.URL)
+	client := newCloudClient()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := waitForRun(ctx, client, &inngest.FunctionRun{ID: "r1", Status: "RUNNING"}, time.Minute)
+	requireExit(t, err, clierr.ExitInterrupted)
+
+	_, err = waitForRun(context.Background(), client, &inngest.FunctionRun{ID: "r1", Status: "RUNNING"}, time.Minute)
+	requireErrContains(t, err, "waiting for run")
+}
+
+func TestRunsWait(t *testing.T) {
+	var slowPolls atomic.Int32
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs/ok":  jsonOK(runJSON("ok", "COMPLETED")),
+		"/v2/runs/bad": jsonOK(runJSON("bad", "CANCELLED")),
+		"/v2/runs/slow": func(w http.ResponseWriter, r *http.Request) {
+			status := "QUEUED"
+			if slowPolls.Add(1) > 1 {
+				status = "RUNNING"
+			}
+			jsonOK(runJSON("slow", status))(w, r)
+		},
+	})
+	setupCloudState(t, srv.URL)
+
+	got, err := runCmd(t, NewRunsCmd(), "wait", "ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if items, _ := decodeList(t, got); len(items) != 1 {
+		t.Errorf("items = %v", items)
+	}
+
+	got, err = runCmd(t, NewRunsCmd(), "wait", "ok", "bad")
+	requireExit(t, err, clierr.ExitCheckFailed)
+	requireErrContains(t, err, "bad (CANCELLED)")
+	if items, _ := decodeList(t, got); len(items) != 2 {
+		t.Errorf("items = %v", items)
+	}
+
+	_, err = runCmd(t, NewRunsCmd(), "wait", "missing")
+	requireExit(t, err, clierr.ExitNotFound)
+	got, err = runCmd(t, NewRunsCmd(), "wait", "ok", "slow", "--wait-timeout", "150ms")
+	requireExit(t, err, clierr.ExitNetwork)
+	requireErrContains(t, err, "waiting for run slow (last status RUNNING)")
+	items, _ := decodeList(t, got)
+	if len(items) != 2 || items[0]["id"] != "ok" || items[0]["status"] != "COMPLETED" ||
+		items[1]["id"] != "slow" || items[1]["status"] != "RUNNING" {
+		t.Errorf("want completed and timed-out runs in order, got %v", items)
+	}
+	_, err = runCmd(t, NewRunsCmd(), "wait")
+	if err == nil {
+		t.Error("wait without IDs must fail")
 	}
 }
 
 func TestRunsTrace(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{"/v2/runs/01RUN1/trace": jsonOK(v2TraceJSON)})
-	defer srv.Close()
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs/01RUN1/trace": jsonOK(v2TraceJSON),
+		"/v2/runs/empty/trace":  jsonOK(`{"data":{"runId":"empty"}}`),
+		"/v2/runs/bad/trace":    jsonStatus(http.StatusBadRequest, v2BadRequest),
+	})
 	setupCloudState(t, srv.URL)
 
-	got, err := runRuns(t, "trace", "01RUN1")
-	if err != nil || !strings.Contains(got, `"s2"`) {
-		t.Errorf("json trace: err=%v out=%s", err, got)
+	got, err := runCmd(t, NewRunsCmd(), "trace", "01RUN1")
+	if err != nil || decodeObject(t, got)["id"] != "s1" {
+		t.Fatalf("json trace: %v %s", err, got)
 	}
 	state.Output = testOutputText
-	got, err = runRuns(t, "trace", "01RUN1")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(got, "my-fn") || !strings.Contains(got, "step-a") || !strings.Contains(got, "12ms") {
-		t.Errorf("text trace:\n%s", got)
+	got, err = runCmd(t, NewRunsCmd(), "trace", "01RUN1")
+	if err != nil || !strings.Contains(got, "my-fn [RUN]") || !strings.Contains(got, "  step-a [RUN]") {
+		t.Fatalf("text trace: %v\n%s", err, got)
 	}
 
-	empty := newMockServer(t, nil, map[string]http.HandlerFunc{"/v2/runs/01RUN1/trace": jsonOK(`{"data":{"runId":"01RUN1"}}`)})
-	defer empty.Close()
-	setupCloudState(t, empty.URL)
-	if _, err := runRuns(t, "trace", "01RUN1"); err == nil || !strings.Contains(err.Error(), "no trace yet") {
-		t.Errorf("empty trace err = %v", err)
-	}
+	_, err = runCmd(t, NewRunsCmd(), "trace", "empty")
+	requireExit(t, err, clierr.ExitNotFound)
+	_, err = runCmd(t, NewRunsCmd(), "trace", "bad")
+	requireErrContains(t, err, "getting run trace")
 }
 
 func TestRunsCancel(t *testing.T) {
-	cancelled := false
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs/01RUN1/cancel": func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost {
-				t.Errorf("method = %s", r.Method)
-			}
-			cancelled = true
-			jsonOK(`{"data":{"runId":"01RUN1"}}`)(w, r)
-		},
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{
+		"POST /v2/runs/r1/cancel":   jsonOK(`{"data":{"runId":"r1"}}`),
+		"POST /v2/runs/done/cancel": jsonStatus(http.StatusConflict, `{"errors":[{"code":"run_already_ended","message":"run has already ended"}]}`),
 	})
-	defer srv.Close()
 	setupCloudState(t, srv.URL)
 
-	orig := isInteractiveFn
-	isInteractiveFn = func() bool { return false }
-	t.Cleanup(func() { isInteractiveFn = orig })
+	got, err := runCmd(t, NewRunsCmd(), "cancel", "r1", "--yes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj := decodeObject(t, got); obj["runId"] != "r1" || obj["status"] != "CANCELLED" {
+		t.Errorf("result = %v", obj)
+	}
+	if rec.last(t).Body != "{}" {
+		t.Errorf("cancel body = %q, want {}", rec.last(t).Body)
+	}
 
-	got, err := runRuns(t, "cancel", "01RUN1", "--force")
-	if err != nil || !cancelled || !strings.Contains(got, `"CANCELLED"`) {
-		t.Errorf("cancel --force: err=%v cancelled=%v out=%s", err, cancelled, got)
+	if _, err := runCmd(t, NewRunsCmd(), "cancel", "r1", "--force"); err != nil {
+		t.Errorf("--force alias: %v", err)
+	}
+
+	_, err = runCmd(t, NewRunsCmd(), "cancel", "done", "-y")
+	requireExit(t, err, clierr.ExitConflict)
+}
+
+func TestRunsCancel_ConfirmationAndDryRun(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{"POST /v2/runs/r1/cancel": jsonOK(`{"data":{"runId":"r1"}}`)})
+	setupCloudState(t, srv.URL)
+
+	got, err := runCmd(t, NewRunsCmd(), "cancel", "r1", "--dry-run")
+	if err != nil || decodeObject(t, got)["dryRun"] != true || len(rec.all()) != 0 {
+		t.Fatalf("dry run: %v %s (requests %d)", err, got, len(rec.all()))
+	}
+
+	setInteractive(t, false)
+	_, err = runCmd(t, NewRunsCmd(), "cancel", "r1")
+	requireExit(t, err, clierr.ExitUsage)
+	requireErrContains(t, err, "--yes")
+
+	setInteractive(t, true)
+	setStdin(t, "n\n")
+	_, stderr, err := runCmdStderr(t, NewRunsCmd(), "cancel", "r1")
+	requireErrContains(t, err, "aborted")
+	if !strings.Contains(stderr, "Cancel run r1? [y/N]") {
+		t.Errorf("prompt = %q", stderr)
+	}
+	if len(rec.all()) != 0 {
+		t.Error("declining must not cancel")
+	}
+
+	setStdin(t, "yes\n")
+	if _, _, err := runCmdStderr(t, NewRunsCmd(), "cancel", "r1"); err != nil || len(rec.all()) != 1 {
+		t.Fatalf("confirmed cancel: %v", err)
 	}
 }
 
 func TestRunsReplay(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs/01RUN1/rerun": jsonOK(`{"data":{"runId":"01NEW"}}`),
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{
+		"POST /v2/runs/r1/rerun":  jsonOK(`{"data":{"runId":"r2"}}`),
+		"POST /v2/runs/bad/rerun": jsonStatus(http.StatusBadRequest, `{"errors":[{"code":"invalid_request","message":"rerun step not found"}]}`),
 	})
-	defer srv.Close()
 	setupCloudState(t, srv.URL)
 
-	got, err := runRuns(t, "replay", "01RUN1")
+	got, err := runCmd(t, NewRunsCmd(), "replay", "r1", "--yes")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	var result map[string]string
-	if err := json.Unmarshal([]byte(got), &result); err != nil {
-		t.Fatalf("parse: %v\n%s", err, got)
+	if obj := decodeObject(t, got); obj["originalRunId"] != "r1" || obj["runId"] != "r2" {
+		t.Errorf("result = %v", obj)
 	}
-	if result["originalRunID"] != "01RUN1" || result["newRunID"] != "01NEW" {
-		t.Errorf("result = %v", result)
+	if rec.last(t).Body != "{}" {
+		t.Errorf("body = %q", rec.last(t).Body)
+	}
+
+	if _, err := runCmd(t, NewRunsCmd(), "rerun", "r1", "--yes", "--from-step", "s1", "--input", `[{"a":1}]`); err != nil {
+		t.Fatal(err)
+	}
+	if body := rec.last(t).Body; body != `{"fromStep":{"stepId":"s1","input":[{"a":1}]}}` {
+		t.Errorf("from-step body = %s", body)
+	}
+
+	for _, args := range [][]string{{"--input", "[1]"}, {"--from-step", "s1", "--input", `{"a":1}`}} {
+		_, err := runCmd(t, NewRunsCmd(), append([]string{"replay", "r1", "--yes"}, args...)...)
+		requireExit(t, err, clierr.ExitUsage)
+	}
+	_, err = runCmd(t, NewRunsCmd(), "replay", "bad", "--yes", "--from-step", "nope")
+	requireErrContains(t, err, "rerun step not found")
+}
+
+func TestRunsReplay_ConfirmationAndDryRun(t *testing.T) {
+	srv, rec := newMockServer(t, nil)
+	setupCloudState(t, srv.URL)
+	setInteractive(t, false)
+
+	_, err := runCmd(t, NewRunsCmd(), "replay", "r1")
+	requireExit(t, err, clierr.ExitUsage)
+	requireErrContains(t, err, "refusing to replay run r1 without confirmation: pass --yes")
+
+	got, err := runCmd(t, NewRunsCmd(), "replay", "r1", "--from-step", "s1", "--input", `["replacement"]`, "--dry-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := decodeObject(t, `{"dryRun":true,"action":"replay run",
+		"request":{"runId":"r1","fromStep":{"stepId":"s1","input":["replacement"]}}}`)
+	if obj := decodeObject(t, got); !reflect.DeepEqual(obj, want) {
+		t.Errorf("dry run = %v, want %v", obj, want)
+	}
+	if reqs := rec.all(); len(reqs) != 0 {
+		t.Errorf("refusals and dry runs must not call the API: %+v", reqs)
 	}
 }
 
-func TestRunsWatch_PrintsEachRunOnceUntilCancelled(t *testing.T) {
-	calls := 0
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
+func TestRunsWatch_NDJSONAndStatusChanges(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var calls atomic.Int32
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{
 		"/v2/runs": func(w http.ResponseWriter, r *http.Request) {
-			calls++
-			if r.URL.Query().Get("order") != "ASC" {
-				t.Errorf("watch must poll ascending, got %s", r.URL.RawQuery)
+			n := calls.Add(1)
+			switch {
+			case n == 2:
+				jsonStatus(http.StatusRequestTimeout, `{"errors":[{"message":"request timed out"}]}`)(w, r)
+			case n <= 3:
+				jsonOK(`{"data":[{"id":"r1","status":"RUNNING"}],"page":{}}`)(w, r)
+			case n <= 6:
+				jsonOK(`{"data":[{"id":"r1","status":"COMPLETED"},{"id":"r2","status":"QUEUED"}],"page":{}}`)(w, r)
+			default:
+				cancel()
 			}
-			jsonOK(`{"data":[`+v2RunJSON+`],"page":{"hasMore":false}}`)(w, r)
 		},
 	})
-	defer srv.Close()
 	setupCloudState(t, srv.URL)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	var stdout string
+	stderr := captureStderr(t, func() {
+		stdout = captureStdout(t, func() {
+			if err := watchRuns(ctx, newCloudClient(), inngest.ListRunsOptions{AppIDs: []string{"app-1"}}, time.Millisecond); err != nil {
+				t.Errorf("watch: %v", err)
+			}
+		})
+	})
+
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
+	if len(lines) != 3 || !strings.Contains(lines[0], `"RUNNING"`) || !strings.Contains(lines[1], `"COMPLETED"`) || !strings.Contains(lines[2], `"r2"`) {
+		t.Errorf("NDJSON lines = %q", lines)
+	}
+	if !strings.Contains(stderr, "Error polling runs") {
+		t.Errorf("stderr = %q", stderr)
+	}
+	reqs := rec.all()
+	if len(reqs) != 7 {
+		t.Fatalf("requests = %d, want 7", len(reqs))
+	}
+	from := strings.Join(reqs[0].Query["from"], ",")
+	fields := [...]string{"queuedAt", "startedAt", "endedAt"}
+	for i, r := range reqs[:6] {
+		if got, want := strings.Join(r.Query["timeField"], ","), fields[i%len(fields)]; got != want {
+			t.Errorf("request %d timeField = %q, want %q", i, got, want)
+		}
+		if got := strings.Join(r.Query["appId"], ","); got != "app-1" {
+			t.Errorf("request %d appId = %q, want app-1", i, got)
+		}
+		if got := strings.Join(r.Query["from"], ","); got == "" || got != from {
+			t.Errorf("request %d from = %q, want the original window start %q after a failed poll", i, got, from)
+		}
+	}
+	if got := strings.Join(reqs[6].Query["from"], ","); got == "" || got == from {
+		t.Errorf("from = %q, want it to advance after a successful poll", got)
+	}
+}
+
+func TestRunsWatch_FollowsPages(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	cmd := NewRunsCmd()
-	cmd.SetArgs([]string{"watch", "--interval", "100ms"})
-	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetErr(&bytes.Buffer{})
+	var calls atomic.Int32
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs": func(w http.ResponseWriter, r *http.Request) {
+			switch calls.Add(1) {
+			case 1:
+				jsonOK(`{"data":[{"id":"r1","status":"QUEUED"}],"page":{"hasMore":true,"cursor":"next"}}`)(w, r)
+			case 2:
+				jsonOK(`{"data":[{"id":"r2","status":"QUEUED"}],"page":{"cursor":"last"}}`)(w, r)
+			case 3, 4:
+				jsonOK(`{"data":[],"page":{}}`)(w, r)
+			default:
+				cancel()
+			}
+		},
+	})
+	setupCloudState(t, srv.URL)
+
 	var err error
-	got := captureStdout(t, func() { err = cmd.ExecuteContext(ctx) })
+	out := captureStdout(t, func() {
+		_ = captureStderr(t, func() {
+			err = watchRuns(ctx, newCloudClient(), inngest.ListRunsOptions{}, time.Millisecond)
+		})
+	})
 	if err != nil {
-		t.Fatalf("watch should exit cleanly on cancel, got %v", err)
+		t.Fatal(err)
 	}
-	if calls < 2 {
-		t.Errorf("expected repeated polling, got %d calls", calls)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 2 || decodeObject(t, lines[0])["id"] != "r1" || decodeObject(t, lines[1])["id"] != "r2" {
+		t.Errorf("NDJSON lines = %q, want both pages", lines)
 	}
-	if n := strings.Count(got, "01RUN1"); n != 1 {
-		t.Errorf("run printed %d times, want exactly once:\n%s", n, got)
+	reqs := rec.all()
+	if len(reqs) != 5 {
+		t.Fatalf("requests = %d, want 5", len(reqs))
+	}
+	for i, want := range []struct{ field, cursor string }{
+		{"queuedAt", ""}, {"queuedAt", "next"}, {"startedAt", ""}, {"endedAt", ""}, {"queuedAt", ""},
+	} {
+		q := reqs[i].Query
+		if strings.Join(q["timeField"], ",") != want.field || strings.Join(q["cursor"], ",") != want.cursor {
+			t.Errorf("request %d timeField/cursor = %v/%v, want %q/%q", i, q["timeField"], q["cursor"], want.field, want.cursor)
+		}
+	}
+}
+
+func TestRunsWatch_StopsOnPermanentAPIError(t *testing.T) {
+	for _, tt := range []struct {
+		status int
+		exit   int
+	}{
+		{http.StatusBadRequest, clierr.ExitError},
+		{http.StatusNotFound, clierr.ExitNotFound},
+		{http.StatusUnprocessableEntity, clierr.ExitError},
+		{http.StatusNotImplemented, clierr.ExitError},
+	} {
+		t.Run(http.StatusText(tt.status), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var calls atomic.Int32
+			srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+				"/v2/runs": func(w http.ResponseWriter, r *http.Request) {
+					if calls.Add(1) > 1 {
+						cancel()
+					}
+					jsonStatus(tt.status, v2BadRequest)(w, r)
+				},
+			})
+			setupCloudState(t, srv.URL)
+
+			var err error
+			_ = captureStderr(t, func() {
+				err = watchRuns(ctx, newCloudClient(), inngest.ListRunsOptions{}, time.Millisecond)
+			})
+			requireExit(t, err, tt.exit)
+			if got := clierr.HTTPStatus(err); got != tt.status {
+				t.Errorf("HTTP status = %d, want %d", got, tt.status)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Errorf("requests = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestRunsWatch_TextStopsOnAuthError(t *testing.T) {
+	var calls atomic.Int32
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs": func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) > 1 {
+				jsonStatus(http.StatusUnauthorized, v2Unauthorized)(w, r)
+				return
+			}
+			jsonOK(`{"data":[`+v2RunJSON+`],"page":{}}`)(w, r)
+		},
+	})
+	setupCloudState(t, srv.URL)
+	state.Output = testOutputText
+
+	var err error
+	out := captureStdout(t, func() {
+		_ = captureStderr(t, func() {
+			err = watchRuns(context.Background(), newCloudClient(), inngest.ListRunsOptions{}, time.Millisecond)
+		})
+	})
+	requireExit(t, err, clierr.ExitAuth)
+	if !strings.Contains(out, "COMPLETED") || !strings.Contains(out, "My Fn") {
+		t.Errorf("text line = %q", out)
+	}
+}
+
+func TestRunsWatch_Validation(t *testing.T) {
+	setupCloudState(t, "http://127.0.0.1:1")
+	_, err := runCmd(t, NewRunsCmd(), "watch", "--interval", "100ms")
+	requireExit(t, err, clierr.ExitUsage)
+	_, err = runCmd(t, NewRunsCmd(), "watch", "--function", "f")
+	requireExit(t, err, clierr.ExitUsage)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cmd := NewRunsCmd()
+	cmd.SetArgs([]string{"watch", "--interval", "1s"})
+	_ = captureStderr(t, func() {
+		if err := cmd.ExecuteContext(ctx); err != nil {
+			t.Errorf("a cancelled watch should exit cleanly: %v", err)
+		}
+	})
+}
+
+func TestRunsWatch_CancelDuringPoll(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs": func(w http.ResponseWriter, r *http.Request) {
+			cancel()
+			jsonStatus(http.StatusBadRequest, v2BadRequest)(w, r)
+		},
+	})
+	setupCloudState(t, srv.URL)
+	_ = captureStderr(t, func() {
+		if err := watchRuns(ctx, newCloudClient(), inngest.ListRunsOptions{}, time.Millisecond); err != nil {
+			t.Errorf("watch: %v", err)
+		}
+	})
+}
+
+func TestRunsJobs(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{
+		"/v1/runs/r1/jobs": jsonOK(`{"data":[{"JobID":"j1","kind":"edge","at":"2024-01-01T00:00:00Z","position":2,"attempt":1,"Raw":{"x":1}}]}`),
+	})
+	setupCloudState(t, srv.URL)
+
+	got, err := runCmd(t, NewRunsCmd(), "jobs", "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, _ := decodeList(t, got)
+	if len(items) != 1 || items[0]["id"] != "j1" || items[0]["kind"] != "edge" {
+		t.Errorf("jobs = %v", items)
+	}
+	if rec.last(t).Auth == "" {
+		t.Error("v1 request must carry the signing key")
+	}
+
+	state.Config = &config.Config{APIKey: "api-key-only"}
+	_, err = runCmd(t, NewRunsCmd(), "jobs", "r1")
+	requireExit(t, err, clierr.ExitAuth)
+	requireErrContains(t, err, "signing key")
+}
+
+func TestRunsScore(t *testing.T) {
+	srv, rec := newMockServer(t, map[string]http.HandlerFunc{
+		"POST /v2/runs/r1/scores": jsonOK(`{"data":[{"runId":"r1","name":"accuracy","value":0.9}]}`),
+	})
+	setupCloudState(t, srv.URL)
+
+	got, err := runCmd(t, NewRunsCmd(), "score", "r1", "--name", "accuracy", "--value", "0.9", "--experiment", "exp", "--variant", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if items, _ := decodeList(t, got); len(items) != 1 || items[0]["name"] != "accuracy" {
+		t.Errorf("scores = %v", items)
+	}
+	if body := rec.last(t).Body; body != `[{"name":"accuracy","value":0.9,"experiment":{"id":"exp","variant":"a"}}]` {
+		t.Errorf("body = %s", body)
+	}
+
+	for _, value := range []string{"true", "false", "-1.5e2"} {
+		if _, err := runCmd(t, NewRunsCmd(), "score", "r1", "--name", "n", "--value", value, "--step", "grade"); err != nil {
+			t.Fatal(err)
+		}
+		if body := rec.last(t).Body; body != `[{"name":"n","value":`+value+`,"stepId":"grade"}]` {
+			t.Errorf("--value %s body = %s", value, body)
+		}
+	}
+
+	file := t.TempDir() + "/scores.json"
+	batch := `[{"name":"a","value":1},{"name":"b","value":false,"stepId":"s"}]`
+	writeFile(t, file, batch)
+	if _, err := runCmd(t, NewRunsCmd(), "score", "r1", "--file", file); err != nil {
+		t.Fatal(err)
+	}
+	if body := rec.last(t).Body; body != batch {
+		t.Errorf("file body = %s", body)
+	}
+}
+
+func TestRunsScore_Validation(t *testing.T) {
+	srv, rec := newMockServer(t, nil)
+	setupCloudState(t, srv.URL)
+	t.Cleanup(func() {
+		if n := len(rec.all()); n != 0 {
+			t.Errorf("made %d requests for invalid score input, want none", n)
+		}
+	})
+	dir := t.TempDir()
+	valid := dir + "/valid.json"
+	writeFile(t, valid, `[{"name":"a","value":1}]`)
+	bad := dir + "/bad.json"
+	writeFile(t, bad, `{"name":"a"}`)
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"missing value", []string{"--name", "n"}, "pass --name and --value"},
+		{"missing name", []string{"--value", "1"}, "pass --name and --value"},
+		{"missing variant", []string{"--name", "n", "--value", "1", "--experiment", "e"}, "--experiment and --variant go together"},
+		{"step and experiment", []string{"--name", "n", "--value", "1", "--step", "s", "--experiment", "e", "--variant", "v"}, "experiment scores must be run-scoped"},
+		{"file is not an array", []string{"--file", bad}, "--file must hold a JSON array"},
+		{"file and name", []string{"--file", valid, "--name", "n"}, "not both"},
+		{"file and step", []string{"--file", valid, "--step", "s"}, "--file cannot be combined"},
+		{"file and empty step", []string{"--file", valid, "--step="}, "--file cannot be combined"},
+		{"file and experiment", []string{"--file", valid, "--experiment", "e"}, "--file cannot be combined"},
+		{"file and variant", []string{"--file", valid, "--variant", "v"}, "--file cannot be combined"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := runCmd(t, NewRunsCmd(), append([]string{"score", "r1"}, tc.args...)...)
+			requireExit(t, err, clierr.ExitUsage)
+			requireErrContains(t, err, tc.want)
+		})
+	}
+
+	_, err := runCmd(t, NewRunsCmd(), "score", "r1", "--file", dir+"/missing.json")
+	requireErrContains(t, err, "reading")
+
+	for _, value := range []string{"", "good", `"quoted"`, `"true"`, "[1]", "{}", "null", "NaN", "Inf", "1e309"} {
+		_, err := runCmd(t, NewRunsCmd(), "score", "r1", "--name", "n", "--value", value)
+		requireExit(t, err, clierr.ExitUsage)
+		requireErrContains(t, err, "--value must be a number or true/false")
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"empty file", "", "--file must hold a JSON array"},
+		{"empty batch", `[]`, "1–100 scores, got 0"},
+		{"oversized batch", `[` + strings.Repeat(`{"name":"n","value":1},`, inngest.MaxScoresPerRequest) + `{"name":"n","value":1}]`, "1–100 scores, got 101"},
+		{"text", `[{"name":"a","value":1},{"name":"b","value":"good"}]`, "score 2: value must be a number or true/false"},
+		{"overflow", `[{"name":"a","value":1e309}]`, "score 1: value must be a number or true/false"},
+		{"missing value", `[{"name":"a"}]`, "score 1: value must be a number or true/false"},
+		{"null value", `[{"name":"a","value":null}]`, "score 1: value must be a number or true/false"},
+		{"step and experiment", `[{"name":"a","value":1,"stepId":"s","experiment":{"id":"e","variant":"v"}}]`, "experiment scores must be run-scoped"},
+	} {
+		t.Run("file/"+tc.name, func(t *testing.T) {
+			file := t.TempDir() + "/scores.json"
+			writeFile(t, file, tc.body)
+			_, err := runCmd(t, NewRunsCmd(), "score", "r1", "--file", file)
+			requireExit(t, err, clierr.ExitUsage)
+			requireErrContains(t, err, tc.want)
+		})
 	}
 }
 
 func TestRunHelpers(t *testing.T) {
-	if got := splitCSV(" a, ,b,"); len(got) != 2 || got[0] != "a" || got[1] != "b" {
-		t.Errorf("splitCSV = %v", got)
+	started := time.Now().Add(-3 * time.Second)
+	if d := runDuration(inngest.FunctionRun{StartedAt: &started}); !strings.HasSuffix(d, "…") {
+		t.Errorf("running duration = %q", d)
 	}
-	if got := splitCSV(""); got != nil {
-		t.Errorf("splitCSV(\"\") = %v, want nil", got)
+	if d := runDuration(inngest.FunctionRun{}); d != "" {
+		t.Errorf("empty duration = %q", d)
 	}
-
-	if ts, err := parseSince("since", "2024-01-02T03:04:05Z"); err != nil || ts.Year() != 2024 {
-		t.Errorf("parseSince RFC3339 = (%v, %v)", ts, err)
+	if l := runStartedLabel(inngest.FunctionRun{QueuedAt: &started}); l == "" {
+		t.Error("queued label should fall back to queuedAt")
 	}
-	if ts, err := parseSince("since", "1h"); err != nil || time.Since(ts) < 59*time.Minute {
-		t.Errorf("parseSince duration = (%v, %v)", ts, err)
+	if l := runStartedLabel(inngest.FunctionRun{}); l != "" {
+		t.Errorf("empty label = %q", l)
 	}
-	if _, err := parseSince("until", "nope"); err == nil || !strings.Contains(err.Error(), "--until") {
-		t.Errorf("parseSince invalid = %v", err)
+	if n := runFunctionName(inngest.FunctionRun{FunctionID: "f"}); n != "f" {
+		t.Errorf("name fallback = %q", n)
 	}
-
-	start := time.Now().Add(-3 * time.Second)
-	end := start.Add(1500 * time.Millisecond)
-	cases := []struct {
-		name string
-		run  inngest.FunctionRun
-		want string
-	}{
-		{"durationMs wins", inngest.FunctionRun{DurationMs: 2500, StartedAt: &start, EndedAt: &end}, "2.5s"},
-		{"ended-started", inngest.FunctionRun{StartedAt: &start, EndedAt: &end}, "1.5s"},
-		{"none", inngest.FunctionRun{}, ""},
+	if s := formatJSONInline([]byte(`"plain"`)); s != "plain" {
+		t.Errorf("formatJSONInline = %q", s)
 	}
-	for _, tc := range cases {
-		if got := runDuration(tc.run); got != tc.want {
-			t.Errorf("%s: runDuration = %q, want %q", tc.name, got, tc.want)
-		}
-	}
-	if got := runDuration(inngest.FunctionRun{StartedAt: &start}); !strings.HasSuffix(got, "…") {
-		t.Errorf("running duration = %q, want trailing ellipsis", got)
-	}
-	if got := runFunctionName(inngest.FunctionRun{FunctionID: "fn-1"}); got != "fn-1" {
-		t.Errorf("runFunctionName fallback = %q", got)
-	}
-	if got := runFunctionName(inngest.FunctionRun{FunctionID: "fn-1", Function: &inngest.Function{Name: "N"}}); got != "N" {
-		t.Errorf("runFunctionName = %q", got)
+	if s := formatLocalTime(nil); s != "" {
+		t.Errorf("formatLocalTime(nil) = %q", s)
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Error branches and text-detail formatting
-// ---------------------------------------------------------------------------
-
-const (
-	runsPath      = "/v2/runs/01RUN1"
-	runsTracePath = "/v2/runs/01RUN1/trace"
-)
-
-func TestRunsCmd_BareHelp(t *testing.T) {
-	cmd := NewRunsCmd()
-	cmd.SetArgs([]string{})
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("unexpected error from bare runs command: %v", err)
-	}
-	if !strings.Contains(buf.String(), "Available Commands") {
-		t.Errorf("expected help text, got:\n%s", buf.String())
-	}
-}
-
-func TestRunsGet_ErrorPaths(t *testing.T) {
-	tests := []struct {
-		name   string
-		routes map[string]http.HandlerFunc
-		args   []string
-		want   string
-	}{
-		{
-			name:   "get run fails",
-			routes: map[string]http.HandlerFunc{runsPath: jsonStatus(http.StatusUnauthorized, v2Unauthorized)},
-			args:   []string{"get", "01RUN1"},
-			want:   "getting run:",
-		},
-		{
-			name: "trace fetch fails with non-404",
-			routes: map[string]http.HandlerFunc{
-				runsPath:      jsonOK(`{"data":{"id":"01RUN1","status":"COMPLETED"}}`),
-				runsTracePath: jsonStatus(http.StatusInternalServerError, v2ServerError),
-			},
-			args: []string{"get", "01RUN1"},
-			want: "getting run trace:",
-		},
-		{
-			name: "wait polls and the poll fails",
-			routes: map[string]http.HandlerFunc{
-				runsPath: func() http.HandlerFunc {
-					calls := 0
-					return func(w http.ResponseWriter, r *http.Request) {
-						calls++
-						if calls == 1 {
-							jsonOK(`{"data":{"id":"01RUN1","status":"RUNNING"}}`)(w, r)
-							return
-						}
-						jsonStatus(http.StatusInternalServerError, v2ServerError)(w, r)
-					}
-				}(),
-			},
-			args: []string{"get", "01RUN1", "--wait"},
-			want: "waiting for run:",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := newMockServer(t, nil, tc.routes)
-			defer srv.Close()
-			setupCloudState(t, srv.URL)
-
-			_, err := runRuns(t, tc.args...)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("err = %v, want containing %q", err, tc.want)
-			}
-		})
-	}
-}
-
-func TestRunsTrace_FetchError(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		runsTracePath: jsonStatus(http.StatusUnauthorized, v2Unauthorized),
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
-
-	_, err := runRuns(t, "trace", "01RUN1")
-	if err == nil || !strings.Contains(err.Error(), "getting run trace:") {
-		t.Errorf("err = %v, want containing %q", err, "getting run trace:")
-	}
-	if !inngest.IsAuthError(err) {
-		t.Errorf("expected auth error to be preserved for the exit code, got %v", err)
-	}
-}
-
-// A run with an app that reports an SDK, plus a trace span timed by
-// startedAt/endedAt rather than durationMs.
-func TestRunsGet_TextDetailWithAppSDK(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		runsPath: jsonOK(`{"data":{"id":"01RUN1","status":"COMPLETED",
-			"app":{"id":"app-1","name":"billing-app","sdkLanguage":"typescript","sdkVersion":"3.16.1"},
-			"function":{"id":"fn-1","name":"My Fn","slug":"my-fn"},
-			"trigger":{"eventName":"user.signup","cronSchedule":"*/5 * * * *"}}}`),
-		runsTracePath: jsonOK(`{"data":{"runId":"01RUN1","rootSpan":{"id":"s1","name":"my-fn","status":"COMPLETED",
-			"startedAt":"2024-01-01T00:00:00Z","endedAt":"2024-01-01T00:00:02.500Z"}}}`),
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
-	state.Output = testOutputText
-
-	got, err := runRuns(t, "get", "01RUN1")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	for _, want := range []string{"App:", "billing-app", "SDK:", "typescript/3.16.1", "Cron:", "*/5 * * * *", "2.5s"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("text detail missing %q:\n%s", want, got)
-		}
-	}
-}
-
-// A run with no app object, no timestamps, a batch trigger, an unnamed function
-// and a plain-string output exercises every fallback in printRunDetail.
-func TestRunsGet_TextDetailFallbacks(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		runsPath: jsonOK(`{"data":{"id":"01RUN1","status":"QUEUED",
-			"function":{"name":"Unnamed","app":{"id":"app-9"}},
-			"trigger":{"eventName":"user.signup","eventIds":["01EV","02EV"],"isBatch":true},
-			"output":"plain text result"}}`),
-		runsTracePath: jsonStatus(http.StatusNotFound, `{"errors":[{"code":"not_found","message":"no trace"}]}`),
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
-	state.Output = testOutputText
-
-	got, err := runRuns(t, "get", "01RUN1")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	for _, want := range []string{"App ID:", "app-9", "Batch:", "yes", "Event IDs:", "01EV, 02EV", "Output:", "plain text result", "Unnamed ()"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("text detail missing %q:\n%s", want, got)
-		}
-	}
-	for _, unwanted := range []string{"Queued:", "Started:", "Ended:", "Trace:"} {
-		if strings.Contains(got, unwanted) {
-			t.Errorf("text detail should omit %q:\n%s", unwanted, got)
-		}
-	}
-}
-
-func TestRunsCancel_Prompt(t *testing.T) {
-	tests := []struct {
-		name        string
-		stdin       string
-		wantCancel  bool
-		wantStderr  string
-		wantInOut   string
-		wantNoOutIn string
-	}{
-		{name: "y confirms", stdin: "y\n", wantCancel: true, wantStderr: "Cancel run 01RUN1?", wantInOut: `"CANCELLED"`},
-		{name: "yes confirms", stdin: "yes\n", wantCancel: true, wantStderr: "Cancel run 01RUN1?", wantInOut: `"CANCELLED"`},
-		{name: "n aborts", stdin: "n\n", wantCancel: false, wantStderr: "Aborted.", wantNoOutIn: `"CANCELLED"`},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			cancelled := false
-			srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-				"/v2/runs/01RUN1/cancel": func(w http.ResponseWriter, r *http.Request) {
-					cancelled = true
-					jsonOK(`{"data":{"runId":"01RUN1"}}`)(w, r)
-				},
-			})
-			defer srv.Close()
-			setupCloudState(t, srv.URL)
-			setStdin(t, tc.stdin)
-
-			var got string
-			stderr := captureStderr(t, func() {
-				var err error
-				got, err = runRuns(t, "cancel", "01RUN1")
-				if err != nil {
-					t.Errorf("unexpected error: %v", err)
+func TestRunsGet_TimeoutDuringPoll(t *testing.T) {
+	var calls atomic.Int32
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs/slow": func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) > 1 {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(2 * time.Second):
 				}
-			})
+			}
+			jsonOK(runJSON("slow", "RUNNING"))(w, r)
+		},
+	})
+	setupCloudState(t, srv.URL)
 
-			if cancelled != tc.wantCancel {
-				t.Errorf("cancel request sent = %v, want %v", cancelled, tc.wantCancel)
-			}
-			if !strings.Contains(stderr, tc.wantStderr) {
-				t.Errorf("stderr = %q, want containing %q", stderr, tc.wantStderr)
-			}
-			if tc.wantInOut != "" && !strings.Contains(got, tc.wantInOut) {
-				t.Errorf("stdout = %q, want containing %q", got, tc.wantInOut)
-			}
-			if tc.wantNoOutIn != "" && strings.Contains(got, tc.wantNoOutIn) {
-				t.Errorf("stdout = %q, should not contain %q", got, tc.wantNoOutIn)
-			}
-		})
+	_, err := runCmd(t, NewRunsCmd(), "get", "slow", "--wait", "--wait-timeout", "50ms")
+	requireExit(t, err, clierr.ExitNetwork)
+	requireErrContains(t, err, "timed out after 50ms")
+}
+
+func TestRuns_OutputWriteFailures(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"/v2/runs/ok":       jsonOK(runJSON("ok", "COMPLETED")),
+		"/v2/runs/ok/trace": jsonOK(v2TraceJSON),
+	})
+	setupCloudState(t, srv.URL)
+	if err := runCmdClosedStdout(t, NewRunsCmd(), "get", "ok"); err == nil || exitCode(err) == clierr.ExitCheckFailed {
+		t.Errorf("get: err = %v, want the write error", err)
+	}
+	if err := runCmdClosedStdout(t, NewRunsCmd(), "wait", "ok"); err == nil {
+		t.Error("wait: want the write error")
 	}
 }
 
-func TestRunsCancelAndReplay_Errors(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs/01RUN1/cancel": jsonStatus(http.StatusInternalServerError, v2ServerError),
-		"/v2/runs/01RUN1/rerun":  jsonStatus(http.StatusInternalServerError, v2ServerError),
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
-
-	for _, tc := range []struct{ args, want string }{
-		{"cancel 01RUN1 --force", "cancelling run:"},
-		{"replay 01RUN1", "replaying run:"},
-	} {
-		_, err := runRuns(t, strings.Fields(tc.args)...)
-		if err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%s: err = %v, want containing %q", tc.args, err, tc.want)
+func TestWatchRuns_ForgetOldStatuses(t *testing.T) {
+	setupCloudState(t, "")
+	now := time.Now()
+	printed := watchedRuns{
+		"expired": {status: statusRunning, lastSeen: now.Add(-2 * watchOverlap)},
+		"recent":  {status: statusRunning, lastSeen: now.Add(-2 * watchOverlap)},
+	}
+	stdout := captureStdout(t, func() {
+		if err := printRunChanges([]inngest.FunctionRun{{ID: "recent", Status: statusRunning}}, printed, now); err != nil {
+			t.Error(err)
 		}
+	})
+	if stdout != "" {
+		t.Errorf("duplicate status printed: %s", stdout)
+	}
+	printed.forgetBefore(now.Add(-watchOverlap))
+	if _, ok := printed["expired"]; ok {
+		t.Error("run last seen outside the overlap was retained")
+	}
+	if got := printed["recent"]; !got.lastSeen.Equal(now) || got.status != statusRunning {
+		t.Errorf("recent run not retained: %v", got)
 	}
 }
 
-// A failing poll is reported on stderr and watch keeps going until cancelled.
-func TestRunsWatch_PollErrorContinues(t *testing.T) {
-	calls := 0
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": func(w http.ResponseWriter, r *http.Request) {
-			calls++
-			jsonStatus(http.StatusInternalServerError, v2ServerError)(w, r)
-		},
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-	defer cancel()
-	cmd := NewRunsCmd()
-	cmd.SetArgs([]string{"watch", "--interval", "50ms"})
-	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetErr(&bytes.Buffer{})
-
-	var err error
-	stderr := captureStderr(t, func() { err = cmd.ExecuteContext(ctx) })
+func TestPrintRunChanges_WriteFailure(t *testing.T) {
+	setupCloudState(t, "http://127.0.0.1:1")
+	r, w, err := os.Pipe()
 	if err != nil {
-		t.Fatalf("watch should exit cleanly on cancel, got %v", err)
+		t.Fatal(err)
 	}
-	if calls < 2 {
-		t.Errorf("watch should keep polling after an error, got %d calls", calls)
+	_ = r.Close()
+	_ = w.Close()
+	old := os.Stdout
+	os.Stdout = w
+	err = printRunChanges([]inngest.FunctionRun{{ID: "r1", Status: "RUNNING"}}, watchedRuns{}, time.Now())
+	os.Stdout = old
+	if err == nil {
+		t.Fatal("want the write error")
 	}
-	if !strings.Contains(stderr, "Error polling runs:") {
-		t.Errorf("stderr = %q, want containing %q", stderr, "Error polling runs:")
-	}
-	// "Stopped." is deliberately not asserted here: it races. When the context
-	// expires while a poll is in flight, runs.go returns silently via the
-	// ctx.Err() check instead of printing it. TestRunsWatch_StoppedOnCancel
-	// below covers that line deterministically.
 }
 
-// Cancelling between polls prints the "Stopped." banner. The server blocks
-// until the test cancels, so the ctx.Done() arm of the select always wins.
-func TestRunsWatch_StoppedOnCancel(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": jsonStatus(http.StatusOK, `{"data":[],"metadata":{"fetchedAt":"2024-01-01T00:00:00Z","cachedUntil":null}}`),
-	})
-	defer srv.Close()
+func TestRunsWatch_StopsOnWriteFailure(t *testing.T) {
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{"/v2/runs": jsonOK(`{"data":[{"id":"r1","status":"RUNNING"}],"page":{}}`)})
 	setupCloudState(t, srv.URL)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cmd := NewRunsCmd()
-	// A long interval guarantees no poll fires before the cancel lands, so the
-	// ctx.Done() branch is the one that runs.
-	cmd.SetArgs([]string{"watch", "--interval", "1h"})
-	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetErr(&bytes.Buffer{})
-
-	var err error
-	stderr := captureStderr(t, func() {
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			err = cmd.ExecuteContext(ctx)
-		}()
-		cancel()
-		<-done
-	})
-
+	r, w, err := os.Pipe()
 	if err != nil {
-		t.Fatalf("watch should exit cleanly on cancel, got %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(stderr, "Stopped.") {
-		t.Errorf("stderr = %q, want containing %q", stderr, "Stopped.")
-	}
-}
-
-// When the context expires mid-request watch exits silently instead of
-// reporting the cancellation as a polling error.
-func TestRunsWatch_ContextCancelledDuringPoll(t *testing.T) {
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": func(w http.ResponseWriter, r *http.Request) {
-			<-r.Context().Done()
-		},
+	_ = r.Close()
+	_ = w.Close()
+	old := os.Stdout
+	os.Stdout = w
+	_ = captureStderr(t, func() {
+		err = watchRuns(context.Background(), newCloudClient(), inngest.ListRunsOptions{}, time.Millisecond)
 	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	defer cancel()
-	cmd := NewRunsCmd()
-	cmd.SetArgs([]string{"watch", "--interval", "20ms"})
-	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetErr(&bytes.Buffer{})
-
-	var err error
-	stderr := captureStderr(t, func() { err = cmd.ExecuteContext(ctx) })
-	if err != nil {
-		t.Fatalf("watch should exit cleanly when the context is cancelled, got %v", err)
-	}
-	if strings.Contains(stderr, "Error polling runs:") {
-		t.Errorf("cancellation must not be reported as a polling error:\n%s", stderr)
+	os.Stdout = old
+	if err == nil {
+		t.Fatal("want the write error")
 	}
 }
 
-// A run queued after the watch started advances the cursor for the next poll.
-func TestRunsWatch_AdvancesCursorFromQueuedAt(t *testing.T) {
-	queued := time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
-	var froms []string
-	srv := newMockServer(t, nil, map[string]http.HandlerFunc{
-		"/v2/runs": func(w http.ResponseWriter, r *http.Request) {
-			froms = append(froms, r.URL.Query().Get("from"))
-			jsonOK(`{"data":[{"id":"01RUN1","status":"RUNNING","function":{"id":"fn-1","name":"My Fn"},
-				"trigger":{"eventName":"user.signup"},"queuedAt":"`+queued+`"}],"page":{"hasMore":false}}`)(w, r)
-		},
-	})
-	defer srv.Close()
-	setupCloudState(t, srv.URL)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-	defer cancel()
-	cmd := NewRunsCmd()
-	cmd.SetArgs([]string{"watch", "--interval", "50ms"})
-	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetErr(&bytes.Buffer{})
-
-	var err error
-	got := captureStdout(t, func() { err = cmd.ExecuteContext(ctx) })
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(froms) < 2 {
-		t.Fatalf("expected at least 2 polls, got %d", len(froms))
-	}
-	if froms[1] == froms[0] {
-		t.Errorf("second poll should start from the newest queuedAt, got %q both times", froms[0])
-	}
-	if !strings.Contains(got, "01RUN1") || !strings.Contains(got, "My Fn") {
-		t.Errorf("watch output = %q", got)
-	}
-}
-
-func TestRunStartedLabel(t *testing.T) {
-	started := time.Date(2024, 1, 1, 10, 30, 0, 0, time.UTC)
-	queued := time.Date(2024, 1, 1, 9, 15, 0, 0, time.UTC)
-
-	tests := []struct {
-		name string
-		run  inngest.FunctionRun
-		want string
-	}{
-		{"startedAt wins", inngest.FunctionRun{StartedAt: &started, QueuedAt: &queued}, started.Local().Format("15:04:05")},
-		{"queuedAt fallback", inngest.FunctionRun{QueuedAt: &queued}, queued.Local().Format("15:04:05")},
-		{"neither", inngest.FunctionRun{}, ""},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := runStartedLabel(tc.run); got != tc.want {
-				t.Errorf("runStartedLabel = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestRunDetailHelpers(t *testing.T) {
-	if got := formatLocalTime(nil); got != "" {
-		t.Errorf("formatLocalTime(nil) = %q, want empty", got)
-	}
-	ts := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	if got := formatLocalTime(&ts); got != ts.Local().Format(time.RFC3339) {
-		t.Errorf("formatLocalTime = %q", got)
+func TestFirstNonEmpty(t *testing.T) {
+	if got := firstNonEmpty("", "b", "c"); got != "b" {
+		t.Errorf("firstNonEmpty = %q", got)
 	}
 	if got := firstNonEmpty("", ""); got != "" {
-		t.Errorf("firstNonEmpty(\"\", \"\") = %q, want empty", got)
+		t.Errorf("all empty = %q", got)
 	}
-	if got := firstNonEmpty("", "b"); got != "b" {
-		t.Errorf("firstNonEmpty = %q, want %q", got, "b")
+}
+
+// Regression: the dev server reports a sleeping run as COMPLETED with no
+// endedAt; "runs wait" must keep polling until the run really ends.
+func TestRunsWait_DevKeepsPollingUnendedRun(t *testing.T) {
+	var calls atomic.Int32
+	srv, _ := newMockServer(t, map[string]http.HandlerFunc{
+		"GET /api/v2/runs/sleepy": func(w http.ResponseWriter, r *http.Request) {
+			body := `{"data":{"id":"sleepy","status":"COMPLETED","startedAt":"2026-09-01T10:00:00Z"}}`
+			if calls.Add(1) >= 3 {
+				body = `{"data":{"id":"sleepy","status":"COMPLETED","startedAt":"2026-09-01T10:00:00Z","endedAt":"2026-09-01T10:05:00Z"}}`
+			}
+			jsonOK(body)(w, r)
+		},
+	})
+	setupDevState(t, srv.URL)
+
+	got, err := runCmd(t, NewRunsCmd(), "wait", "sleepy")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := formatJSONInline(json.RawMessage(`"plain text"`)); got != "plain text" {
-		t.Errorf("formatJSONInline string = %q", got)
-	}
-	if got := formatJSONInline(json.RawMessage(`{"ok":true}`)); got != `{"ok":true}` {
-		t.Errorf("formatJSONInline object = %q", got)
+	items, _ := decodeList(t, got)
+	if len(items) != 1 || items[0]["status"] != "COMPLETED" || items[0]["endedAt"] == nil || calls.Load() != 3 {
+		t.Errorf("items = %v after %d polls, want the ended run after 3", items, calls.Load())
 	}
 }

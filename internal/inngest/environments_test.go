@@ -36,10 +36,9 @@ func TestListEnvironments_Paginates(t *testing.T) {
 }
 
 func TestListEnvironments_Dev(t *testing.T) {
-	srv, _ := newV2Server(t, map[string]v2Route{
+	srv := newDevServer(t, map[string]v2Route{
 		"GET /api/v2/envs": staticRoute(testV2Envs),
 	})
-	// newV2Server asserts the cloud bearer; dev mode sends none, so use a bare client.
 	client := NewClient(ClientOptions{DevServerURL: srv.URL, DevMode: true, SigningKey: testAPIKey})
 	envs, err := client.ListEnvironments(context.Background())
 	if err != nil || len(envs) != 2 {
