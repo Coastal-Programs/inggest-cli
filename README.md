@@ -48,7 +48,7 @@ go install github.com/Coastal-Programs/inggest-cli/cmd/inngest@latest
 
 Requires Go 1.27+.
 
-**Option 2: npm** (members of the `@coastal-programs` npm org; Node.js 22+)
+**Option 2: npm** (public; Node.js 22+, no npm login required)
 ```bash
 npm install -g @coastal-programs/inggest
 ```

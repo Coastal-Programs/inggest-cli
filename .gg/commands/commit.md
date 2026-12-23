@@ -3,45 +3,15 @@ name: commit
 description: Run checks, commit, push, and create a versioned release tag that triggers npm publishing via CI
 ---
 
-## CRITICAL: This is a PRIVATE package
+## npm Publishing
 
-- `@coastal-programs/inggest` and all platform sub-packages are **private/restricted** npm packages — that is what the paid npm plan is for.
-- **NEVER** change `npm publish --access restricted` to `--access public` in `.github/workflows/release.yml`. Publishing public would leak a private CLI.
-- A `404 Not Found` on `PUT` during publish is **always a token problem**, never an `--access` problem. Do not "fix" it by changing access.
-
-## CRITICAL: npm Token Requirements
-
-- The `NPM_TOKEN` secret is a single **Granular Access Token** shared across all
-  `@coastal-programs` CLI repos (`inggest-cli`, `notion-cli`, `sageo-cli`).
-- It must be configured as: **Packages and scopes = Read and write**, scope
-  **`@coastal-programs`**, **Bypass 2FA = on**, **no IP range restriction**.
-- A `404 Not Found` on `PUT` during publish means the token lacks **write**
-  scope on `@coastal-programs` — fix the token's permission, NOT `--access`.
-- A `403 Forbidden` means the secret is missing/expired in the repo.
-- npm no longer offers "Classic" tokens — Granular with the scope above is the
-  supported setup. A correctly-scoped Granular token publishes fine.
-- Token rotation is the **user's** responsibility — surface it as a blocker and
-  stop; never attempt to work around it. Never paste a token into chat or a file.
-- Set the secret across all three repos at once:
-  `gh secret set NPM_TOKEN --org Coastal-Programs --repos inggest-cli,notion-cli,sageo-cli`
-
-## Autonomy
-
-Run this whole process end-to-end **without asking the user to confirm** any
-of the following — the decisions below are already made:
-
-- Whether to commit, bump, tag, and push — yes, always, once checks pass.
-- The version number for a routine patch release — computed mechanically (see Step 5).
-- Which files to stage — the changed files relevant to the work.
-
-Only stop and ask the user when:
-
-- A pre-flight check (`go vet`, `go test -race`) fails and the fix is non-obvious.
-- The working tree is not on `main`, or has unrelated uncommitted changes.
-- The changelog flags a major or breaking release, or the next version does not
-  sort above the current one (see Step 5).
-- A genuine prerequisite is missing that only the user can supply (e.g. the
-  `NPM_TOKEN` secret needs rotating). Surface it as a blocker, do not guess.
+- The wrapper and all five platform packages are public. Keep `--access public`
+  in both workflow publish commands and `publishConfig.access` set to `public`
+  in all six manifests. Explicit access can also expose older versions.
+- The Release workflow uses the existing `NPM_TOKEN` secret. Token-based
+  publishing requires a granular token with write access to the
+  `@coastal-programs` scope and Bypass 2FA enabled. See [npm's token documentation](https://docs.npmjs.com/about-access-tokens).
+  No local npm login is needed. Do not change the secret during a release.
 
 ---
 
@@ -168,12 +138,7 @@ grep '"version"' package.json npm/*/package.json
 
 ## Step 6 — Update CHANGELOG.md
 
-If `## [Unreleased]` exists, rename that heading to `## [X.Y.Z] - YYYY-MM-DD`
-using `NEXT_VERSION` and the release date. Merge any new bullets into that
-section, preserving the existing notes and migration guidance. Do not add a
-separate version section.
-
-If there is no `## [Unreleased]`, add a new section at the top (below `# Changelog`):
+Add the new section directly below `# Changelog`. Preserve historical entries.
 
 ```markdown
 ## [X.Y.Z] - YYYY-MM-DD
@@ -199,63 +164,39 @@ git add package.json npm/darwin-arm64/package.json npm/darwin-x64/package.json \
         CHANGELOG.md
 # If Step 6 updated the support table, also run: git add SECURITY.md
 git commit -m "chore: release v${NEXT_VERSION}"
+git push origin main
+# Wait for CI on this commit. Show the version and changelog and get approval
+# before tagging or publishing.
 git tag -a "v${NEXT_VERSION}" -m "Release v${NEXT_VERSION}"
-git push --follow-tags
+git push origin "refs/tags/v${NEXT_VERSION}"
 ```
 
 Pushing the tag triggers `.github/workflows/release.yml`, which:
 
 1. Cross-compiles 5 binaries via `scripts/release.sh`
 2. Copies binaries into each `npm/<platform>/` directory
-3. Publishes the 5 platform packages to npm (`--access restricted`)
-4. Publishes the root `@coastal-programs/inggest` wrapper package
+3. Publishes the 5 platform packages to npm (`--access public`)
+4. Publishes the root `@coastal-programs/inggest` wrapper package (`--access public`)
 5. Creates a GitHub Release with `dist/*` artefacts and CHANGELOG notes
 
-### If the release run FAILS
+### If publishing fails
 
-The tag is already consumed and npm rejects re-publishing the same version.
-Recover by shipping the next number — do NOT reuse the tag:
-
-```bash
-git tag -d "v${NEXT_VERSION}"                       # delete local tag
-git push origin ":refs/tags/v${NEXT_VERSION}"       # delete remote tag
-```
-
-Then fix the root cause (usually the `NPM_TOKEN` secret), re-run Step 5
-onward to bump to the next version, and tag again.
-
----
+Record the exact npm error and which packages landed, then stop. Do not retry
+blindly, unpublish, or move or delete the tag.
 
 ## Step 8 — Verify (after CI completes)
 
-The **CI release run is the authoritative source of truth** — not `npm view`.
-
-```bash
-# Watch the release run to completion
-gh run watch "$(gh run list --workflow=release.yml --limit 1 --json databaseId --jq '.[0].databaseId')" --exit-status
-
-# Confirm each publish step succeeded (look for "+ @coastal-programs/...@<version>")
-gh run view <run-id> --json jobs --jq '.jobs[].steps[] | "\(.conclusion)\t\(.name)"'
-
-# Confirm GitHub Release
-gh release view "v${NEXT_VERSION}"
-```
-
-> **Note:** `npm view @coastal-programs/inggest version` often returns `E404`
-> for several minutes after a successful publish — private/restricted packages
-> lag in npm's read cache. A 404 from `npm view` right after a green CI run is
-> NOT a failure. Trust the CI publish log (`+ @coastal-programs/...@<version>`).
-
----
+Watch the Release run for the exact tag. Verify all six npm versions without
+logging in; allow about ten minutes for public registry visibility. Time a
+clean install of the pinned wrapper in a scratch directory, run
+`./node_modules/.bin/inngest version`, and record the install time and package
+sizes. Confirm the GitHub Release has five platform archives and verify them
+against `checksums.txt`.
 
 ## Troubleshooting
 
 | Problem | Cause | Fix |
 |---------|-------|-----|
-| CI `npm publish` → 404 on PUT | Token lacks write scope on `@coastal-programs` | Regenerate Granular token with Packages = Read and write, scope `@coastal-programs` |
-| CI `npm publish` → 403 Forbidden | `NPM_TOKEN` secret missing or expired | Re-set the secret across all three repos via `gh secret set` |
-| CI `npm publish` → OTP required | Token's "Bypass 2FA" not enabled | Regenerate Granular token with Bypass 2FA on |
-| `npm view` returns 404 after green CI | Private-package read-cache lag | Not a failure — trust the CI publish log; recheck in a few minutes |
+| CI publish returns 401, 403, 404, or an OTP error | Authentication or access may be wrong | Record the exact error and stop; do not change the secret |
 | Version mismatch after install | A platform `package.json` not bumped | Rerun `./scripts/bump-version.sh <version>` |
 | Release notes blank | CHANGELOG heading format wrong | Must be exactly `## [X.Y.Z] - YYYY-MM-DD` |
-| Release run failed, tag stuck | Tag consumed, npm rejects re-publish | Delete the tag (see Step 7), bump to the next version, re-tag |

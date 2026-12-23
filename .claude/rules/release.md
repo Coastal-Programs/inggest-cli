@@ -27,7 +27,7 @@ Format: `type: description` — imperative, lowercase, no trailing period
 
 ## Before Every Commit
 ```bash
-make check   # fmt + vet + test
+make check   # formatting, vet, and lint
 ```
 
 ## Cutting a Release
@@ -79,23 +79,25 @@ This release adds run-replay and backlog commands, and fixes GraphQL pagination.
 
 ### Release Steps
 
-1. Write `CHANGELOG.md` entry (see format above)
-2. `./scripts/bump-version.sh X.Y.Z` — bumps all 6 package.json files
-3. `make release` — cross-compiles binaries AND copies them into `npm/<platform>/` dirs
-4. (Optional local publish) `cd npm/darwin-arm64 && npm publish --access restricted && cd ../..` etc.
-5. `git add package.json npm/*/package.json CHANGELOG.md`
-6. `git commit -m "chore: release vX.Y.Z"`
-7. `git tag -a vX.Y.Z -m "Release vX.Y.Z"` — annotated tags only, never lightweight
-8. `git push --follow-tags`
+1. Review changes since the last tag and add the new `CHANGELOG.md` entry.
+2. Run the version bump helper; verify all six versions and all five optional dependency pins.
+3. Run `make check`, `make test`, and `go test -tags integration -race ./internal/cli/...`.
+4. Run `make release VERSION=vX.Y.Z` in a scratch copy. Copy `LICENSE` and `THIRD_PARTY_NOTICES.md` into each platform package as CI does; run `npm pack --dry-run` in each of the six package directories.
+5. Stage and commit only the intended release files. Push `main` and wait for CI to pass on that commit.
+6. Show the version and changelog and get approval before tagging or publishing.
+7. Create an annotated tag (`git tag -a vX.Y.Z -m "Release vX.Y.Z"`) and push only that tag (`git push origin refs/tags/vX.Y.Z`).
+8. Watch the Release run. Verify all six versions anonymously on npm, time a clean install, record package sizes, and check all five GitHub archives against `checksums.txt`.
 
-Pushing the tag triggers `.github/workflows/release.yml`, which cross-compiles, copies binaries, publishes all 6 npm packages (`--access restricted`), and creates the GitHub Release.
-
-> Never push a tag without a well-written CHANGELOG entry first.
+Pushing the tag triggers `.github/workflows/release.yml`. If publishing fails,
+record the exact npm error and which packages landed, then stop. Do not retry
+blindly, unpublish, or delete or move the tag.
 
 ### npm Publishing Notes
 
-- **Token type**: MUST use Classic Automation token (not Granular) — granular tokens cannot create new scoped packages
-- **2FA bypass**: Token must have "Bypass 2FA" enabled
-- **Publish order**: Platform packages FIRST, root wrapper LAST
-- **GitHub secret**: `NPM_TOKEN` already set in repo; refresh at https://www.npmjs.com/settings/jakeschepis/tokens
-- **Access**: all packages publish with `--access restricted` (private scoped)
+- **Access**: all six packages use `--access public` and `publishConfig.access: public`.
+  This can make previously private versions public too.
+- **Publish order**: the five platform packages first, then the root wrapper.
+- **Authentication**: the Release workflow uses the existing `NPM_TOKEN` secret.
+  Direct CI publishing needs a granular token with write access to the scope and
+  Bypass 2FA enabled. See [npm's token documentation](https://docs.npmjs.com/about-access-tokens).
+  Do not change the secret during a release.

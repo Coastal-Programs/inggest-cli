@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.0.1] - 2026-12-23
+
+The CLI and all five platform packages are now public on npm. CLI behaviour is unchanged from v1.0.0.
+
 ## [1.0.0] - 2026-12-03
 
 This breaking release makes output and exit codes consistent for
@@ -264,11 +268,8 @@ code changes.
 ### Fixed
 - Release workflow: publish scoped npm packages with `--access public` (was `--access restricted`, which requires a paid npm org plan and caused E402 errors)
 
-> **Historical note:** The `--access public` switch above applied to the 0.2.2 release only.
-> The release workflow was changed back to `--access restricted` shortly afterward, and the
-> npm org is now on a paid plan — so the scoped `@coastal-programs/*` packages are published
-> privately. See `.github/workflows/release.yml` and `.claude/rules/release.md` for the
-> current, intended behaviour.
+> **Historical note:** The release workflow switched back to `--access restricted`
+> shortly after 0.2.2. Public npm publishing resumed in 1.0.1.
 
 ## [0.2.1] - 2026-05-06
 

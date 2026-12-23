@@ -1,6 +1,6 @@
 {
   "name": "@coastal-programs/inggest",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Inngest CLI for AI Agents & Automation — monitor, debug, and manage Inngest functions from the terminal.",
   "repository": {
     "type": "git",
@@ -24,13 +24,13 @@
     "postinstall": "node install.js"
   },
   "publishConfig": {
-    "access": "restricted"
+    "access": "public"
   },
   "optionalDependencies": {
-    "@coastal-programs/inggest-darwin-arm64": "1.0.0",
-    "@coastal-programs/inggest-darwin-x64": "1.0.0",
-    "@coastal-programs/inggest-linux-x64": "1.0.0",
-    "@coastal-programs/inggest-linux-arm64": "1.0.0",
-    "@coastal-programs/inggest-windows-x64": "1.0.0"
+    "@coastal-programs/inggest-darwin-arm64": "1.0.1",
+    "@coastal-programs/inggest-darwin-x64": "1.0.1",
+    "@coastal-programs/inggest-linux-x64": "1.0.1",
+    "@coastal-programs/inggest-linux-arm64": "1.0.1",
+    "@coastal-programs/inggest-windows-x64": "1.0.1"
   }
 }
