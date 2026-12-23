@@ -84,14 +84,9 @@ jobs:
             exit 1
           fi
 
-      # npm access — IMPORTANT: `--access restricted` (used below and set as `publishConfig.access`
-      # in all six package.json files) publishes the scoped @coastal-programs/* packages as
-      # PRIVATE. Private scoped packages require the npm org to be on a PAID plan; on a free plan
-      # `npm publish` fails with E402 (Payment Required). The 0.2.2 release temporarily switched
-      # to `--access public` as a free-plan workaround (see CHANGELOG.md). The org is now on a
-      # paid plan, so the restricted (private) publishes below succeed. If the org ever reverts
-      # to a free plan, change both `npm publish` commands to `--access public` and set
-      # `publishConfig.access` to "public" in all six package.json files.
+      # Publish all six scoped packages publicly. Keep --access public here
+      # and publishConfig.access set to public in all six manifests.
+      # This can also make previously private versions public.
       # LICENSE and THIRD_PARTY_NOTICES.md are copied into every package before
       # publishing. Each sub-package ships the statically linked binary, which
       # embeds Apache-2.0 and BSD-3-Clause modules whose terms require their
@@ -103,13 +98,13 @@ jobs:
           for dir in npm/darwin-arm64 npm/darwin-x64 npm/linux-x64 npm/linux-arm64 npm/windows-x64; do
             echo "Publishing ${dir}..."
             cp LICENSE THIRD_PARTY_NOTICES.md "${dir}/"
-            (cd "${dir}" && npm publish --access restricted)
+            (cd "${dir}" && npm publish --access public)
           done
 
       - name: Publish root package to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access restricted
+        run: npm publish --access public
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3

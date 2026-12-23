@@ -1,6 +1,6 @@
 {
   "name": "@coastal-programs/inggest-windows-x64",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "The Windows x64 binary for the Inngest CLI.",
   "repository": {
     "type": "git",
@@ -18,7 +18,7 @@
     "x64"
   ],
   "publishConfig": {
-    "access": "restricted"
+    "access": "public"
   },
   "files": [
     "inngest.exe",

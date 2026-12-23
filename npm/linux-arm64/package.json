@@ -1,6 +1,6 @@
 {
   "name": "@coastal-programs/inggest-linux-arm64",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "The Linux ARM64 binary for the Inngest CLI.",
   "repository": {
     "type": "git",
@@ -18,7 +18,7 @@
     "arm64"
   ],
   "publishConfig": {
-    "access": "restricted"
+    "access": "public"
   },
   "files": [
     "inngest",

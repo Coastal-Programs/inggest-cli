@@ -3,12 +3,15 @@ name: commit
 description: Run checks, commit, push, and create a versioned release tag that triggers npm publishing via CI
 ---
 
-## CRITICAL: npm Token Requirements
+## npm Publishing
 
-- The `NPM_TOKEN` repo secret **must** be a **Classic Automation** token (not Granular).
-- Classic Automation tokens bypass 2FA — without this, CI publish fails with OTP errors.
-- Granular tokens return 404 on PUT for new packages.
-- If expired or missing: https://www.npmjs.com/settings/jakeschepis/tokens → "Generate New Token" → **Classic** → **Automation**.
+- The wrapper and all five platform packages are public. Keep `--access public`
+  in both workflow publish commands and `publishConfig.access` set to `public`
+  in all six manifests. Explicit access can also expose older versions.
+- The Release workflow uses the existing `NPM_TOKEN` secret. Token-based
+  publishing requires a granular token with write access to the
+  `@coastal-programs` scope and Bypass 2FA enabled. See [npm's token documentation](https://docs.npmjs.com/about-access-tokens).
+  No local npm login is needed. Do not change the secret during a release.
 
 ---
 
@@ -142,44 +145,41 @@ git add package.json npm/darwin-arm64/package.json npm/darwin-x64/package.json \
         npm/linux-arm64/package.json npm/linux-x64/package.json npm/windows-x64/package.json \
         CHANGELOG.md
 git commit -m "chore: release v${NEXT_VERSION}"
+git push origin main
+# Wait for CI on this commit. Show the version and changelog and get approval
+# before tagging or publishing.
 git tag -a "v${NEXT_VERSION}" -m "Release v${NEXT_VERSION}"
-git push --follow-tags
+git push origin "refs/tags/v${NEXT_VERSION}"
 ```
 
 Pushing the tag triggers `.github/workflows/release.yml`, which:
 
 1. Cross-compiles 5 binaries via `scripts/release.sh`
 2. Copies binaries into each `npm/<platform>/` directory
-3. Publishes the 5 platform packages to npm (`--access restricted`)
-4. Publishes the root `@coastal-programs/inggest` wrapper package
+3. Publishes the 5 platform packages to npm (`--access public`)
+4. Publishes the root `@coastal-programs/inggest` wrapper package (`--access public`)
 5. Creates a GitHub Release with `dist/*` artefacts and CHANGELOG notes
 
 ---
 
+### If publishing fails
+
+Record the exact npm error and which packages landed, then stop. Do not retry
+blindly, unpublish, or move or delete the tag.
+
 ## Step 8 — Verify (after CI completes)
 
-```bash
-# Check CI
-gh run list --limit 3
-
-# Confirm npm versions
-npm view @coastal-programs/inggest version
-npm view @coastal-programs/inggest-darwin-arm64 version
-npm view @coastal-programs/inggest-linux-x64 version
-
-# Confirm GitHub Release
-gh release view "v${NEXT_VERSION}"
-```
-
----
+Watch the Release run for the exact tag. Verify all six npm versions without
+logging in; allow about ten minutes for public registry visibility. Time a
+clean install of the pinned wrapper in a scratch directory, run
+`./node_modules/.bin/inngest version`, and record the install time and package
+sizes. Confirm the GitHub Release has five platform archives and verify them
+against `checksums.txt`.
 
 ## Troubleshooting
 
 | Problem | Cause | Fix |
 |---------|-------|-----|
-| CI `npm publish` → 404 on PUT | Granular token + new package | Use Classic Automation token |
-| CI `npm publish` → 403 Forbidden | Token missing or wrong scope | Update `NPM_TOKEN` secret in repo settings |
-| CI `npm publish` → OTP required | Token doesn't bypass 2FA | Create new Classic Automation token with "Bypass 2FA" |
+| CI publish returns 401, 403, 404, or an OTP error | Authentication or access may be wrong | Record the exact error and stop; do not change the secret |
 | Version mismatch after install | A platform `package.json` not bumped | Rerun `./scripts/bump-version.sh X.Y.Z` |
-| `NPM_TOKEN` secret expired | Old token | Regenerate at npmjs.com → update GitHub secret |
 | Release notes blank | CHANGELOG heading format wrong | Must be exactly `## [X.Y.Z] - YYYY-MM-DD` |
